@@ -728,24 +728,24 @@
             </div>
 
             <!-- Real Time Filter Tools & Export Controls -->
-            <div id="pjExportToolsPanel" class="hidden bg-slate-50 rounded-2xl p-4 mb-5 border border-slate-100 grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-              <div class="md:col-span-8 flex flex-wrap gap-2 items-center">
+            <div id="pjExportToolsPanel" class="hidden bg-slate-50 rounded-2xl p-4 mb-5 border border-slate-100 flex flex-col gap-3">
+              <div class="flex flex-wrap gap-2 items-center">
                 <span class="text-xs font-bold text-slate-500 uppercase tracking-wider mr-1">Filter Export PDF:</span>
                 <input type="date" id="pdfStartDate" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1 text-xs outline-none">
                 <span class="text-slate-400 text-xs">s/d</span>
                 <input type="date" id="pdfEndDate" class="bg-white border border-slate-200 rounded-lg px-2.5 py-1 text-xs outline-none">
               </div>
-              <div class="md:col-span-4 flex justify-end gap-1.5 w-full">
-                <button onclick="exportLaporanPDF()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1" title="Unduh Tabel Laporan">
+              <div class="flex flex-wrap gap-1.5">
+                <button onclick="exportLaporanPDF()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1 whitespace-nowrap" title="Unduh Tabel Laporan">
                   <i class="fa-solid fa-file-pdf"></i> Ekspor PDF
                 </button>
-                <button onclick="exportGrafikPDF()" class="bg-amber-500 hover:bg-amber-600 text-amber-950 font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1" title="Unduh Hasil Grafik Statistik">
+                <button onclick="exportGrafikPDF()" class="bg-amber-500 hover:bg-amber-600 text-amber-950 font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1 whitespace-nowrap" title="Unduh Hasil Grafik Statistik">
                   <i class="fa-solid fa-chart-pie"></i> Ekspor PDF Grafik
                 </button>
-                <button onclick="clearDatabaseDialog()" class="bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1">
+                <button onclick="clearDatabaseDialog()" class="bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1 whitespace-nowrap">
                   <i class="fa-solid fa-trash-can"></i> Bersihkan
                 </button>
-                <button id="btnFullReset" onclick="openFullReset()" class="bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1" title="Reset pembersihan menyeluruh untuk batch baru">
+                <button id="btnFullReset" onclick="openFullReset()" class="bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow transition-all flex items-center gap-1 whitespace-nowrap" title="Reset pembersihan menyeluruh untuk batch baru">
                   <i class="fa-solid fa-broom"></i> Reset Menyeluruh
                 </button>
               </div>
@@ -4907,9 +4907,9 @@
       const mon = function (d) { return d.toLocaleDateString('id-ID', { month: 'long' }); };
       let text;
       if (a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth()) {
-        text = a.getDate() + "—" + b.getDate() + " " + mon(a);
+        text = a.getDate() + "—" + b.getDate() + " " + mon(a) + " " + a.getFullYear();
       } else if (a.getFullYear() === b.getFullYear()) {
-        text = a.getDate() + " " + mon(a) + " — " + b.getDate() + " " + mon(b);
+        text = a.getDate() + " " + mon(a) + " — " + b.getDate() + " " + mon(b) + " " + b.getFullYear();
       } else {
         text = a.getDate() + " " + mon(a) + " " + a.getFullYear() + " — " + b.getDate() + " " + mon(b) + " " + b.getFullYear();
       }
