@@ -862,7 +862,7 @@
               <div class="flex-1 bg-white rounded-2xl p-4 border border-amber-100 shadow-sm flex flex-col items-center text-center hover:scale-[1.02] transition-all">
                 <span class="w-8 h-8 bg-slate-800 text-amber-400 font-bold rounded-full flex items-center justify-center text-xs shadow-md mb-2">4</span>
                 <h4 class="font-title text-xs font-bold text-slate-700 uppercase tracking-wide">🛡️ Keaktifan</h4>
-                <p class="text-[10px] text-slate-400 mt-1 leading-relaxed">Partner: 6/6 sampai 0/6. Single: 3/3 sampai 0/3. Kuota HP (Health Point) sudah 0 dan tidak laporan lagi = <strong>Gugur</strong> (partner gugur bersama).</p>
+                <p class="text-[10px] text-slate-400 mt-1 leading-relaxed">Partner: 6/6 sampai 0/6. Single: 3/3 sampai 0/3. Kuota HP (Health Point) mencapai 0 = <strong>Gugur</strong> (partner gugur bersama).</p>
               </div>
             </div>
           </div>
@@ -919,6 +919,7 @@
             </div>
             <div id="hpMonSummary" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-2"></div>
             <p class="text-[11px] text-slate-400 mb-4">Kotak di atas dihitung per individu, dengan HP (Health Point) pribadi maksimal 3. Kartu di bawah menampilkan HP tim: partner maksimal 6, single maksimal 3.</p>
+            <div id="hpZeroNotice" class="hidden"></div>
             <div id="hpMonIndividualOut"></div>
             <div id="hpMonList" class="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[560px] overflow-y-auto pr-1"></div>
             <div id="hpMonEmpty" class="hidden text-center py-10">
@@ -969,7 +970,7 @@
                 </tbody>
               </table>
             </div>
-            <p class="text-[11px] text-slate-400 mt-3 leading-relaxed">Cara membaca: <strong>4/6</strong> berarti sisa 4 dari 6 kuota HP (Health Point) partner, <strong>2/3</strong> berarti sisa 2 dari 3 kuota HP (Health Point) single fighter. Kuota 0 berarti kesempatan tidak laporan sudah habis.</p>
+            <p class="text-[11px] text-slate-400 mt-3 leading-relaxed">Cara membaca: <strong>4/6</strong> berarti sisa 4 dari 6 kuota HP (Health Point) partner, <strong>2/3</strong> berarti sisa 2 dari 3 kuota HP (Health Point) single fighter. Kuota 0 berarti kesempatan tidak laporan habis dan tim dinyatakan gugur.</p>
           </div>
         </div>
 
@@ -1472,7 +1473,19 @@
 
     let isSubmitting = false;
     let isInitialLoad = true;
-    let isSaving = false; 
+    let isSaving = 0;              // 1 saat penyimpanan umum sedang berjalan
+    let saveQueued = false;
+    let saveRetry = 0;
+    let pendingOps = [];           // perubahan laporan yang belum dikonfirmasi server
+    let opsInFlight = false;
+    let opsRetry = 0;
+    let opsTimer = null;
+    let lastLocalChangeAt = 0;     // perubahan lokal terakhir, untuk membuang jawaban sinkron yang basi
+    let lastSyncAt = 0;            // terakhir data lokal dipastikan sama dengan server
+    let dataVersion = null;        // versi data server pada pembacaan terakhir
+    let partnersBase = null;       // partners terakhir yang dikenal server (dasar penggabungan HP)
+    let pendingSavePayload = null; // payload simpan yang gagal, dikirim ulang apa adanya (saveId sama)
+    let absenBusyUntil = 0;
     let statsChart = null; 
     let visibleLogsLimit = 50; 
 
@@ -1595,6 +1608,30 @@
             })
             .catch(function (err) { cb.fail(err); });
         },
+        getDataVersion: function () {
+          const sep = url.indexOf("?") === -1 ? "?" : "&";
+          fetch(url + sep + "action=version&t=" + Date.now(), { method: "GET", redirect: "follow" })
+            .then(function (res) { return res.json(); })
+            .then(function (json) {
+              if (!json || json.ok !== true) throw new Error((json && json.error) || "Respons API tidak valid");
+              cb.ok(json.data.version);
+            })
+            .catch(function (err) { cb.fail(err); });
+        },
+        applyLogOps: function (ops, meta) {
+          fetch(url, {
+            method: "POST",
+            redirect: "follow",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify({ action: "ops", ops: ops, meta: meta || null })
+          })
+            .then(function (res) { return res.json(); })
+            .then(function (json) {
+              if (!json || json.ok !== true) throw new Error((json && json.error) || "Operasi ditolak server");
+              cb.ok(json.data);
+            })
+            .catch(function (err) { cb.fail(err); });
+        },
         saveStateToSheet: function (st) {
           fetch(url, {
             method: "POST",
@@ -1628,10 +1665,118 @@
       if (status === 'syncing') {
         badge.classList.remove('hidden');
         badge.innerHTML = '<i class="fa-solid fa-cloud-arrow-up animate-bounce"></i> Menyinkronkan...';
+      } else if (status === 'pending') {
+        badge.classList.remove('hidden');
+        badge.innerHTML = '<i class="fa-regular fa-clock"></i> Menunggu terkirim' + (pendingOps.length ? ' (' + pendingOps.length + ')' : '');
       } else {
         badge.classList.add('hidden');
       }
     }
+
+    // ===== Sinkronisasi laporan yang aman dari tabrakan antar perangkat =====
+    // Setiap perubahan laporan dikirim sebagai operasi kecil (tambah, ubah, hapus, kosongkan),
+    // bukan dengan menimpa seluruh data, sehingga laporan perangkat lain tidak ikut tertimpa.
+    // Identitas perangkat untuk jejak laporan (tanpa data pribadi)
+    function getClientId() {
+      try {
+        let id = localStorage.getItem('npc_client_id');
+        if (!id) {
+          id = 'dev-' + Math.random().toString(36).slice(2, 8);
+          localStorage.setItem('npc_client_id', id);
+        }
+        return id;
+      } catch (e) { return 'dev-tanpa-storage'; }
+    }
+
+    function getClientMeta() {
+      return { clientId: getClientId(), clientTimeMs: Date.now() };
+    }
+
+    function stateForServer() {
+      const s = Object.assign({}, state, { laporan: [], skipLaporan: true });
+      s.partners = JSON.parse(JSON.stringify(state.partners || []));
+      s.clientId = getClientId();
+      s.partnersBase = partnersBase ? JSON.parse(JSON.stringify(partnersBase)) : null;
+      return s;
+    }
+
+    function persistPendingOps() {
+      try { localStorage.setItem('npc_pending_ops', JSON.stringify(pendingOps)); } catch (e) {}
+    }
+
+    function restorePendingOps() {
+      try {
+        const raw = localStorage.getItem('npc_pending_ops');
+        if (!raw) return;
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) pendingOps = arr;
+      } catch (e) {}
+    }
+
+    function queueLogOp(op) {
+      lastLocalChangeAt = Date.now();
+      if (!isGoogleEnv()) return;
+      pendingOps.push(op);
+      persistPendingOps();
+      updateCloudSyncBadge('pending');
+      flushLogOps();
+    }
+
+    function flushLogOps() {
+      if (opsInFlight || pendingOps.length === 0 || !isGoogleEnv()) return;
+      opsInFlight = true;
+      updateCloudSyncBadge('syncing');
+      const batch = pendingOps.slice(0, 50);
+      getRunner()
+        .withSuccessHandler(function (res) {
+          opsInFlight = false;
+          opsRetry = 0;
+          pendingOps.splice(0, batch.length);
+          persistPendingOps();
+          lastLocalChangeAt = Date.now();
+          const skipped = (res && Array.isArray(res.skipped)) ? res.skipped.map(String) : [];
+          if (skipped.length) {
+            dataVersion = null;   // paksa pembacaan penuh agar sama dengan server
+            const dupe = batch.some(function (op) { return op.type === 'add' && op.log && op.log.status === 'Laporan' && skipped.indexOf(String(op.log.id)) !== -1; });
+            if (dupe) {
+              showCustomAlert("Laporan Sudah Tercatat", "Laporanmu untuk tanggal ini sudah tercatat sebelumnya, jadi kiriman yang kedua tidak ditambahkan.", "fa-solid fa-circle-info", "text-amber-500", "bg-amber-100");
+            }
+          }
+          if (pendingOps.length) flushLogOps();
+          else updateCloudSyncBadge('synced');
+        })
+        .withFailureHandler(function (err) {
+          opsInFlight = false;
+          opsRetry += 1;
+          console.warn("Pengiriman laporan tertunda, akan dicoba lagi:", err);
+          updateCloudSyncBadge('pending');
+          clearTimeout(opsTimer);
+          opsTimer = setTimeout(flushLogOps, Math.min(30000, 2000 * Math.pow(2, Math.min(opsRetry, 4))));
+        })
+        .applyLogOps(batch, getClientMeta());
+    }
+
+    // Menaruh kembali perubahan yang belum terkirim di atas data hasil bacaan server
+    function reapplyPendingOps() {
+      pendingOps.forEach(function (op) {
+        if (op.type === 'clear') {
+          state.laporan = [];
+        } else if (op.type === 'add' && op.log) {
+          if (!state.laporan.some(function (l) { return String(l.id) === String(op.log.id); })) state.laporan.unshift(op.log);
+        } else if (op.type === 'update' && op.log) {
+          const i = state.laporan.findIndex(function (l) { return String(l.id) === String(op.log.id); });
+          if (i >= 0) state.laporan[i] = op.log;
+        } else if (op.type === 'delete') {
+          state.laporan = state.laporan.filter(function (l) { return String(l.id) !== String(op.id); });
+        }
+      });
+    }
+
+    restorePendingOps();
+    window.addEventListener('online', function () { flushLogOps(); });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { flushLogOps(); }
+    });
 
     function fallbackToLocalStorage() {
       const savedState = localStorage.getItem("npc_app_state");
@@ -1653,56 +1798,88 @@
     }
 
     function loadSavedState(isBackgroundSync = false) {
-      if (isSaving) return; 
-      
+      if (isSaving > 0) return;
+      // Sinkron latar tidak boleh menimpa perubahan yang belum terkirim
+      if (isBackgroundSync && (opsInFlight || pendingOps.length > 0)) return;
+
       if (isGoogleEnv()) {
         if (!isBackgroundSync) {
           updateCloudSyncBadge('syncing');
         }
-        getRunner()
-          .withSuccessHandler(function(db) {
-            if (isSaving) return; 
-            
-            if (!db || Object.keys(db).length === 0) {
-              db = {};
-            }
-            state.participants = db.participants || [...CONFIG.initialParticipants];
-            state.laporan = db.laporan || [];
-            state.partners = db.partners || [];
-            state.piketPj = db.piketPj || [];
-            state.securityPin = db.securityPin || CONFIG.defaultPin;
-            state.startDate = db.startDate || "2026-05-01";
-            state.endDate = db.endDate || "2026-05-31";
-            
-            updateCloudSyncBadge('synced');
-            
-            // Perform retroactive check-up on load
-            performRetroactiveAutoAbsen();
-            
-            if (isInitialLoad) {
-              isInitialLoad = false;
-              initApplicationUI();
-            } else {
-              renderLaporanTable();
-              renderHPTable();
-              renderIndividualHpList();
-              renderPiketSchedules();
-              renderBatchPeriodDisplay();
-              updateStatsChart();
-              renderBelumLaporUI();
-              updateHomeStatsGrid();
-            }
-          })
-          .withFailureHandler(function(err) {
-            console.error("Gagal sinkronisasi Google Sheets:", err);
-            showCustomAlert("Gagal Membaca Sheets", "Aplikasi tidak dapat terhubung ke Google Sheets. Sistem beralih ke Database lokal perangkat.", "fa-solid fa-triangle-exclamation", "text-rose-500", "bg-rose-50");
-            if (isInitialLoad) {
-              isInitialLoad = false;
-              fallbackToLocalStorage();
+        const startedAt = Date.now();
+
+        const loadFull = function () {
+          getRunner()
+            .withSuccessHandler(function(db) {
+              if (isSaving > 0) return;
+              // Jawaban yang dimulai sebelum ada perubahan lokal sudah basi, buang saja
+              if (isBackgroundSync && (opsInFlight || pendingOps.length > 0 || startedAt < lastLocalChangeAt)) return;
+
+              if (!db || Object.keys(db).length === 0) {
+                db = {};
+              }
+              state.participants = db.participants || [...CONFIG.initialParticipants];
+              state.laporan = db.laporan || [];
+              state.partners = db.partners || [];
+              partnersBase = JSON.parse(JSON.stringify(state.partners));
+              state.piketPj = db.piketPj || [];
+              state.securityPin = db.securityPin || CONFIG.defaultPin;
+              state.startDate = db.startDate || "2026-05-01";
+              state.endDate = db.endDate || "2026-05-31";
+              if (db.version !== undefined && db.version !== null) dataVersion = String(db.version);
+              lastSyncAt = Date.now();
+              reapplyPendingOps();
+
+              updateCloudSyncBadge(pendingOps.length ? 'pending' : 'synced');
+
+              // Perform retroactive check-up on load
               performRetroactiveAutoAbsen();
-            }
-          })
-          .getDatabase();
+
+              if (isInitialLoad) {
+                isInitialLoad = false;
+                initApplicationUI();
+                flushLogOps();
+              } else {
+                renderLaporanTable();
+                renderHPTable();
+                renderIndividualHpList();
+                renderPiketSchedules();
+                renderBatchPeriodDisplay();
+                updateStatsChart();
+                renderBelumLaporUI();
+                updateHomeStatsGrid();
+              }
+            })
+            .withFailureHandler(function(err) {
+              console.error("Gagal sinkronisasi Google Sheets:", err);
+              if (!isBackgroundSync || isInitialLoad) {
+                showCustomAlert("Gagal Membaca Sheets", "Aplikasi tidak dapat terhubung ke Google Sheets. Sistem beralih ke Database lokal perangkat.", "fa-solid fa-triangle-exclamation", "text-rose-500", "bg-rose-50");
+              }
+              if (isInitialLoad) {
+                isInitialLoad = false;
+                fallbackToLocalStorage();
+                performRetroactiveAutoAbsen();
+              }
+            })
+            .getDatabase();
+        };
+
+        // Sinkron latar: tanya versi dulu (ringan), baca seluruh data hanya jika berubah
+        if (isBackgroundSync && dataVersion !== null) {
+          getRunner()
+            .withSuccessHandler(function (v) {
+              if (startedAt < lastLocalChangeAt) return;
+              if (String(v) === String(dataVersion)) {
+                lastSyncAt = Date.now();
+                return;
+              }
+              loadFull();
+            })
+            .withFailureHandler(function () { loadFull(); })
+            .getDataVersion();
+        } else {
+          loadFull();
+        }
       } else {
         if (isInitialLoad) {
           isInitialLoad = false;
@@ -1719,23 +1896,49 @@
     }
 
     function saveState() {
-      if (isGoogleEnv()) {
-        isSaving = true; 
-        updateCloudSyncBadge('syncing');
-        getRunner()
-          .withSuccessHandler(function() {
-            isSaving = false; 
-            updateCloudSyncBadge('synced');
-          })
-          .withFailureHandler(function(err) {
-            isSaving = false; 
-            console.error("Gagal sinkronisasi penyimpanan cloud:", err);
-            updateCloudSyncBadge('local');
-          })
-          .saveStateToSheet(state);
-      } else {
+      lastLocalChangeAt = Date.now();
+      if (!isGoogleEnv()) {
         localStorage.setItem("npc_app_state", JSON.stringify(state));
+        return;
       }
+      // Penyimpanan umum (HP, piket, pengaturan) dikirim satu per satu agar urutannya tidak terbalik
+      if (isSaving > 0) { saveQueued = true; return; }
+      doSaveState();
+    }
+
+    function doSaveState(retryPayload) {
+      isSaving = 1;
+      saveQueued = false;
+      updateCloudSyncBadge('syncing');
+      // Payload gagal dikirim ulang apa adanya (saveId sama) agar selisih HP tidak terhitung dua kali
+      const sent = retryPayload || stateForServer();
+      if (!sent.saveId) sent.saveId = Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+      getRunner()
+        .withSuccessHandler(function() {
+          isSaving = 0;
+          saveRetry = 0;
+          pendingSavePayload = null;
+          partnersBase = JSON.parse(JSON.stringify(sent.partners)); // dasar baru untuk selisih berikutnya
+          dataVersion = null;                                       // paksa baca ulang agar HP gabungan dari server terambil
+          lastLocalChangeAt = Date.now();
+          if (saveQueued) { doSaveState(); return; }
+          updateCloudSyncBadge(pendingOps.length ? 'pending' : 'synced');
+        })
+        .withFailureHandler(function(err) {
+          console.error("Gagal sinkronisasi penyimpanan cloud:", err);
+          updateCloudSyncBadge('pending');
+          saveRetry += 1;
+          if (saveRetry <= 6) {
+            pendingSavePayload = sent;
+            isSaving = 1; // tahan polling dan simpan lain sampai kiriman ulang dilakukan
+            setTimeout(function () { doSaveState(pendingSavePayload); }, Math.min(30000, 3000 * saveRetry));
+          } else {
+            isSaving = 0;
+            saveQueued = false;
+            pendingSavePayload = null;
+          }
+        })
+        .saveStateToSheet(sent);
     }
 
     function checkWelcomeModalOnLoad() {
@@ -2216,6 +2419,66 @@
       `;
     }
 
+    // ===== Robot alpa =====
+    // Keputusan "Tidak Laporan" hanya diambil dari data yang segar, lalu dikonfirmasi server.
+    // HP dipotong hanya untuk catatan yang benar-benar diterima server, sehingga peserta yang
+    // baru saja lapor di perangkat lain tidak ikut tercatat alpa.
+    function isStateFreshForAbsen() {
+      if (!isGoogleEnv()) return true;
+      return (Date.now() - lastSyncAt) <= 40000 && !opsInFlight && pendingOps.length === 0 && isSaving === 0;
+    }
+
+    function finalizeAbsenChanges() {
+      state.laporan.sort((a, b) => b.id - a.id);
+      saveState();
+      renderLaporanTable();
+      renderHPTable();
+      renderIndividualHpList();
+      updateStatsChart();
+      renderBelumLaporUI();
+      updateHomeStatsGrid();
+    }
+
+    function dispatchAbsenCandidates(candidates) {
+      if (candidates.length === 0) return;
+
+      if (!isGoogleEnv()) {
+        candidates.forEach(function (c) {
+          state.laporan.unshift(c);
+          deductHP(c.name);
+        });
+        finalizeAbsenChanges();
+        return;
+      }
+
+      if (Date.now() < absenBusyUntil) return;
+      if (!isStateFreshForAbsen()) return;
+      absenBusyUntil = Date.now() + 20000;
+
+      getRunner()
+        .withSuccessHandler(function (res) {
+          absenBusyUntil = 0;
+          // Server menolak karena belum jam batas (jam server): jangan coba lagi tiap detik
+          if (res && res.early) absenBusyUntil = Date.now() + 60000;
+          const applied = {};
+          ((res && res.applied) || []).forEach(function (id) { applied[String(id)] = true; });
+          let any = false;
+          candidates.forEach(function (c) {
+            if (!applied[String(c.id)]) return;
+            if (!state.laporan.some(function (l) { return String(l.id) === String(c.id); })) state.laporan.unshift(c);
+            deductHP(c.name);
+            any = true;
+          });
+          dataVersion = null;   // baca ulang penuh agar sama dengan server
+          if (any) finalizeAbsenChanges();
+        })
+        .withFailureHandler(function (err) {
+          console.warn("Pencatatan alpa otomatis ditunda:", err);
+          absenBusyUntil = Date.now() + 15000;
+        })
+        .applyLogOps(candidates.map(function (c) { return { type: 'absen', log: c }; }), getClientMeta());
+    }
+
     function performRetroactiveAutoAbsen() {
       //      // SAFETY GUARDRAIL 1: Jika database benar-benar kosong (setelah di-reset atau awal batch baru),
       // matikan auto-absen retroaktif agar tidak menulis ulang data kosong ke Google Sheets.
@@ -2250,7 +2513,9 @@
         currentDate = maxPastLimit;
       }
 
-      let hasChanges = false;
+      if (!isStateFreshForAbsen()) return;
+
+      const candidates = [];
       const disqNames = getDisqualifiedParticipants();
 
       while (currentDate <= limitDate) {
@@ -2270,25 +2535,14 @@
                 insight: "Tidak Insight",
                 time: "22:00 WIB"
               };
-              state.laporan.push(autoLog);
-              deductHP(name);
-              hasChanges = true;
+              candidates.push(autoLog);
             }
           });
         }
         currentDate.setDate(currentDate.getDate() + 1);
       }
 
-      if (hasChanges) {
-        state.laporan.sort((a, b) => b.id - a.id);
-        saveState();
-        renderLaporanTable();
-        renderHPTable();
-        renderIndividualHpList();
-        updateStatsChart();
-        renderBelumLaporUI();
-        updateHomeStatsGrid();
-      }
+      dispatchAbsenCandidates(candidates);
     }
 
     function checkAndAutoAbsen(wibDate) {
@@ -2297,7 +2551,9 @@
       if (!isDateInBatch(today)) return;
       if (wibDate.getHours() < 22) return;
 
-      let hasNewAutoLogs = false;
+      if (!isStateFreshForAbsen()) return;
+
+      const candidates = [];
       const disqNames = getDisqualifiedParticipants();
 
       state.participants.forEach(name => {
@@ -2314,21 +2570,11 @@
             time: "22:00 WIB"
           };
           
-          state.laporan.unshift(autoLog);
-          deductHP(name); 
-          hasNewAutoLogs = true;
+          candidates.push(autoLog);
         }
       });
 
-      if (hasNewAutoLogs) {
-        saveState();
-        renderLaporanTable();
-        renderHPTable();
-        renderIndividualHpList();
-        updateStatsChart(); 
-        renderBelumLaporUI(); 
-        updateHomeStatsGrid();
-      }
+      dispatchAbsenCandidates(candidates);
     }
 
     function getBelumLaporList() {
@@ -2743,7 +2989,7 @@
             status.innerText = "Backup gagal: " + ((err && err.message) ? err.message : "periksa koneksi dan deploy Backup.gs");
             console.warn("Backup gagal:", err);
           })
-          .backupBatchToArchive(state, batchName, batchLogsForBackup);
+          .backupBatchToArchive(stateForServer(), batchName, batchLogsForBackup);
       };
 
       if (alreadyExists) {
@@ -2886,6 +3132,7 @@
       log.insight = "Insight";
       if (!isPJ) log.editCount = (Number(log.editCount) || 0) + 1;
 
+      queueLogOp({ type: 'update', log: JSON.parse(JSON.stringify(log)) });
       saveState();
       closeEditLog();
       renderLaporanTable();
@@ -3003,7 +3250,7 @@
             status.innerText = "Backup gagal, reset dibatalkan: " + ((err && err.message) ? err.message : "periksa koneksi dan deploy Backup.gs");
             console.warn("Backup sebelum reset gagal:", err);
           })
-          .backupBatchToArchive(state, backupName, getBatchLogs());
+          .backupBatchToArchive(stateForServer(), backupName, getBatchLogs());
       } else {
         performFullReset(opts, false);
       }
@@ -3014,6 +3261,7 @@
 
       if (opts.laporan) {
         state.laporan = [];
+        queueLogOp({ type: 'clear' });
         done.push("laporan dihapus");
       }
       if (opts.participants) {
@@ -3478,7 +3726,7 @@
       const boxRose = "mb-2 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl px-2.5 py-2 text-[11px] font-bold";
       const boxAmber = "mb-2 bg-amber-50 border border-amber-200 text-amber-700 rounded-xl px-2.5 py-2 text-[11px] font-bold";
       const warn = '<i class="fa-solid fa-triangle-exclamation"></i> ';
-      const sisa = p.teamHp > 0 ? " Sisa kuota tidak laporan: " + p.teamHp + "x." : " Kuota habis, tidak laporan sekali lagi berarti gugur.";
+      const sisa = p.teamHp > 0 ? " Sisa kuota HP (Health Point) tim: " + p.teamHp + "/" + p.teamMax + ". Kuota 0 berarti gugur." : " Kuota HP (Health Point) sudah 0, tim dinyatakan gugur.";
       let html = "";
 
       if (!(p.members && p.members.length)) return "";
@@ -3491,9 +3739,9 @@
 
         // 1) HP pribadi
         if (p.sev === "habis") {
-          html += '<div class="' + boxRose + '">' + warn + 'Peringatan gugur individu: HP (Health Point) pribadi kamu habis (0/3)' +
+          html += '<div class="' + boxRose + '">' + warn + 'Perhatian: HP (Health Point) pribadi kamu sudah habis (0/3)' +
             (ownCount > 0 ? ' karena ' + ownCount + ' alpa' : '') + '. ' +
-            (other ? 'Mitra ' + escapeHtmlText(other.name) + (otherHp > 0 ? ' masih punya HP ' + otherHp + '/3.' : ' juga sudah habis HP (Health Point) pribadinya.') : '') + '</div>';
+            (other ? 'Mitra ' + escapeHtmlText(other.name) + (otherHp > 0 ? ' masih punya HP ' + otherHp + '/3.' : ' juga sudah habis HP (Health Point) pribadinya.') : '') + ' Tim baru dinyatakan gugur jika kuota tim mencapai 0.</div>';
         } else if (p.sev === "kritis") {
           html += '<div class="' + boxAmber + '">' + warn + 'HP (Health Point) pribadi kamu hampir habis (' + p.hp + '/3).</div>';
         }
@@ -3549,7 +3797,7 @@
         const current = Math.min(maxHp, Math.max(0, maxHp + hpOffset));
         const inactive = isTeamInactiveFlag(team);
         const sev = getHpSeverity(current, maxHp, inactive);
-        const gugurAt = team.type === "PARTNER" ? 7 : 4;
+        const gugurAt = team.type === "PARTNER" ? 6 : 3;
         const remaining = inactive ? 0 : Math.max(1, gugurAt - lost);
         const stats = getTeamMissStats(team);
         const isPair = team.type === "PARTNER" && stats.members.length > 1;
@@ -3587,6 +3835,20 @@
         tile("Waspada", counts.waspada, "bg-amber-50 text-amber-700 border-amber-200", "fa-solid fa-heart-circle-exclamation") +
         tile("Hampir Habis", counts.kritis, "bg-rose-50 text-rose-700 border-rose-200", "fa-solid fa-heart-crack") +
         tile("Habis / Gugur", counts.habis + counts.gugur, "bg-slate-800 text-white border-slate-700", "fa-solid fa-skull");
+
+      // Pemberitahuan PJ: tim berkuota 0 yang belum ditandai gugur
+      const zn = document.getElementById('hpZeroNotice');
+      if (zn) {
+        const zeroTeams = getZeroQuotaTeams();
+        if (state.currentMode === "PJ" && zeroTeams.length > 0) {
+          zn.className = "bg-slate-800 text-white rounded-2xl p-3 mb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2";
+          zn.innerHTML = '<p class="text-xs font-bold"><i class="fa-solid fa-flag"></i> ' + zeroTeams.length + ' tim sudah berkuota HP (Health Point) 0 tetapi belum ditandai gugur.</p>' +
+            '<button onclick="applyZeroQuotaElimination()" class="bg-amber-400 hover:bg-amber-500 text-amber-950 font-bold text-xs px-3 py-1.5 rounded-lg whitespace-nowrap">Terapkan Gugur</button>';
+        } else {
+          zn.className = "hidden";
+          zn.innerHTML = "";
+        }
+      }
 
       // Daftar kehabisan HP individu padahal masih punya partner
       if (outBox) {
@@ -3685,9 +3947,9 @@
           r.members.forEach(function (m) {
             const mate = r.members.filter(function (x) { return x.name !== m.name; })[0];
             if (m.hp === 0) {
-              warning += warnBox(roseCls, 'Peringatan gugur individu: <strong>' + escapeHtmlText(m.name) + '</strong> kehabisan HP (Health Point) individu (0/3)' +
+              warning += warnBox(roseCls, 'Perhatian: <strong>' + escapeHtmlText(m.name) + '</strong> kehabisan HP (Health Point) individu (0/3)' +
                 (mate ? (mate.hp > 0 ? ' padahal partner (<strong>' + escapeHtmlText(mate.name) + '</strong>) masih punya HP ' + mate.hp + '/3.' : ', partner (<strong>' + escapeHtmlText(mate.name) + '</strong>) juga sudah habis.') : '.') +
-                ' HP tim ' + r.current + '/' + r.maxHp + '.');
+                ' HP tim ' + r.current + '/' + r.maxHp + '. Tim baru gugur jika kuota tim mencapai 0.');
             } else if (m.sev === "kritis") {
               warning += warnBox(amberCls, 'HP (Health Point) individu <strong>' + escapeHtmlText(m.name) + '</strong> hampir habis (' + m.hp + '/3).');
             }
@@ -3706,7 +3968,7 @@
           } else {
             text = (r.sev === "gugur" ? "Gugur: " : "Peringatan gugur: ") + '<strong>' + escapeHtmlText(r.names[0]) + '</strong>' + (r.sev === "gugur" ? "." : ", HP (Health Point) " + (r.sev === "habis" ? "habis" : "hampir habis") + ".");
           }
-          const sisa = r.sev !== "gugur" ? (r.current > 0 ? ' Sisa kuota tidak laporan: ' + r.current + 'x.' : ' Kuota habis, tidak laporan sekali lagi berarti gugur.') : '';
+          const sisa = r.sev !== "gugur" ? (r.current > 0 ? ' Sisa kuota HP (Health Point) tim: ' + r.current + '/' + r.maxHp + '. Kuota 0 berarti gugur.' : ' Kuota HP (Health Point) sudah 0, tim dinyatakan gugur.') : '';
           warning += warnBox(r.sev === "gugur" ? "bg-slate-800 text-white border-slate-700" : roseCls, text + sisa);
         }
 
@@ -3783,7 +4045,7 @@
           pInfo.hp = getPersonalHp(isPair, ownStat ? ownStat.count : 0, teamCurrent);
           pInfo.maxHp = isPair ? 3 : maxHp;
           pInfo.sev = getHpSeverity(pInfo.hp, pInfo.maxHp, false);
-          pInfo.remaining = Math.max(1, (team.type === "PARTNER" ? 7 : 4) - pInfo.lost);
+          pInfo.remaining = Math.max(1, (team.type === "PARTNER" ? 6 : 3) - pInfo.lost);
 
           let isInactive = false;
           if (team.active === false || team.active === "false" || team.active === "FALSE") {
@@ -4278,6 +4540,7 @@
       };
 
       state.laporan.unshift(newLog);
+      queueLogOp({ type: 'add', log: newLog });
 
       if (status === "Tidak Laporan") {
         deductHP(pName);
@@ -4320,26 +4583,64 @@
       }
     }
 
+    // Aturan gugur: kuota HP tim mencapai 0 (partner 0/6, single 0/3)
+    function zeroQuotaThreshold(team) {
+      return team.type === "PARTNER" ? -6 : -3;
+    }
+
+    function getZeroQuotaTeams() {
+      return (state.partners || []).filter(function (t) {
+        const hasName = (t.name1 && t.name1 !== "-") || (t.name2 && t.name2 !== "-");
+        return hasName && !isTeamInactiveFlag(t) && (Number(t.hp) || 0) <= zeroQuotaThreshold(t);
+      });
+    }
+
+    // Menetapkan gugur untuk tim yang kuotanya sudah 0 sebelum aturan ini berlaku (khusus PJ)
+    function applyZeroQuotaElimination() {
+      if (state.currentMode !== "PJ") return;
+      const teams = getZeroQuotaTeams();
+      if (teams.length === 0) {
+        showCustomAlert("Tidak Ada yang Perlu Diproses", "Semua tim yang kuotanya 0 sudah berstatus gugur.", "fa-solid fa-circle-check", "text-emerald-600", "bg-emerald-100");
+        return;
+      }
+      const list = teams.map(function (t) {
+        return (t.type === "PARTNER" && t.name2 && t.name2 !== "-") ? t.name1 + " & " + t.name2 : t.name1;
+      }).join(", ");
+      showCustomConfirm(
+        "Terapkan Aturan Gugur",
+        teams.length + " tim sudah berkuota HP (Health Point) 0: " + list + ". Nyatakan gugur sekarang?",
+        function () {
+          teams.forEach(function (t) { t.active = false; });
+          saveState();
+          renderHPTable();
+          renderIndividualHpList();
+          populateParticipantDropdowns();
+          updateHomeStatsGrid();
+        },
+        "fa-solid fa-flag", "text-slate-600", "bg-slate-100"
+      );
+    }
+
     function deductHP(name) {
       const idx = state.partners.findIndex(item => item.name1 === name || item.name2 === name);
       if (idx !== -1) {
         state.partners[idx].hp -= 1;
         const team = state.partners[idx];
         
-        if (team.type === "PARTNER" && team.hp <= -7) {
+        if (team.type === "PARTNER" && team.hp <= zeroQuotaThreshold(team)) {
           team.active = false;
           triggerSuccessModal(team.name1 + " & " + team.name2, "Gugur");
           
           setTimeout(() => {
             showCustomAlert(
-              "🚨 Batas HP (Health Point) Terlewati! (GUGUR BERSAMA)",
-              `Kelompok Partner [${team.name1}] & [${team.name2}] dinyatakan GUGUR BERSAMA karena kuota HP (Health Point) sudah habis dan tidak laporan lagi!`,
+              "🚨 Kuota HP (Health Point) Habis! (GUGUR BERSAMA)",
+              `Kelompok Partner [${team.name1}] & [${team.name2}] dinyatakan GUGUR BERSAMA karena kuota HP (Health Point) sudah mencapai 0!`,
               "fa-solid fa-skull-crossbones",
               "text-rose-500",
               "bg-rose-50"
             );
           }, 3500);
-        } else if (team.type === "SINGLE" && team.hp <= -4) {
+        } else if (team.type === "SINGLE" && team.hp <= zeroQuotaThreshold(team)) {
           team.active = false;
           triggerSuccessModal(name, "Gugur");
         }
@@ -4518,20 +4819,20 @@
       state.partners[index].hp = Math.min(0, state.partners[index].hp + change);
       
       const team = state.partners[index];
-      if (team.type === "PARTNER" && team.hp <= -7) {
+      if (team.type === "PARTNER" && team.hp <= zeroQuotaThreshold(team)) {
         team.active = false;
         triggerSuccessModal(team.name1 + " & " + team.name2, "Gugur");
         
         setTimeout(() => {
           showCustomAlert(
-            "🚨 Batas HP (Health Point) Terlewati! (GUGUR BERSAMA)",
-            `Kelompok Partner [${team.name1}] & [${team.name2}] dinyatakan GUGUR BERSAMA karena kuota HP (Health Point) sudah habis dan tidak laporan lagi!`,
+            "🚨 Kuota HP (Health Point) Habis! (GUGUR BERSAMA)",
+            `Kelompok Partner [${team.name1}] & [${team.name2}] dinyatakan GUGUR BERSAMA karena kuota HP (Health Point) sudah mencapai 0!`,
             "fa-solid fa-skull-crossbones",
             "text-rose-500",
             "bg-rose-50"
           );
         }, 3500);
-      } else if (team.type === "SINGLE" && team.hp <= -4) {
+      } else if (team.type === "SINGLE" && team.hp <= zeroQuotaThreshold(team)) {
         team.active = false;
         triggerSuccessModal(team.name1, "Gugur");
       } else {
@@ -5147,6 +5448,7 @@
       
       showCustomConfirm("Hapus Laporan", "Apakah Anda yakin ingin menghapus data laporan ini secara permanen?", () => {
         state.laporan = state.laporan.filter(log => log.id !== id);
+        queueLogOp({ type: 'delete', id: id });
         saveState();
         renderLaporanTable();
         renderIndividualHpList();
@@ -5166,6 +5468,7 @@
 
       showCustomConfirm("⚠️ Bersihkan Database", "Tindakan ini akan menghapus SELURUH rekapitulasi data laporan harian peserta. Pastikan Anda sudah menekan Simpan Backup batch di panel PJ. Apakah Anda yakin?", () => {
         state.laporan = [];
+        queueLogOp({ type: 'clear' });
         saveState();
         renderLaporanTable();
         renderIndividualHpList();
