@@ -2019,6 +2019,11 @@
       
       switchMainTab(1); 
       showPjDutyNotification();
+
+      // Render awal semua bagian data (sebelumnya baru muncul setelah ada perubahan data / polling)
+      [renderBelumLaporUI, renderLaporanTable, renderHPTable, renderIndividualHpList].forEach(function (fn) {
+        try { fn(); } catch (e) { console.warn("Render awal dilewati:", fn.name, e); }
+      });
     }
 
     function syncActiveDateDisplay() {
