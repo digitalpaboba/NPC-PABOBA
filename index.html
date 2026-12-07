@@ -611,12 +611,12 @@
               </div>
             </div>
 
-            <!-- Kolom Insight + Pendeteksi Kalimat (hanya titik) -->
+            <!-- Kolom Insight + Pendeteksi Kalimat (titik, tanda seru, tanda tanya) -->
             <div>
               <label for="insightText" class="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">Insight Bacaan (Min. 3 Kalimat)</label>
-              <textarea id="insightText" rows="4" oninput="detectInsightSentences()" placeholder="Tulis insight bacaanmu hari ini. Akhiri setiap kalimat dengan tanda titik. Contoh: Hari ini saya belajar sesuatu. Hal itu mengubah cara pandang saya. Saya akan menerapkannya besok." class="w-full bg-slate-50 border-2 border-slate-100 focus:border-amber-400 focus:bg-white outline-none rounded-xl px-4 py-2.5 text-sm font-medium transition-all text-slate-700 shadow-sm resize-y"></textarea>
+              <textarea id="insightText" rows="4" oninput="detectInsightSentences()" placeholder="Tulis insight bacaanmu hari ini. Akhiri setiap kalimat dengan tanda titik (.), seru (!), atau tanya (?). Contoh: Hari ini saya belajar sesuatu. Apakah itu mengubah cara pandang saya? Pasti, dan saya akan menerapkannya besok!" class="w-full bg-slate-50 border-2 border-slate-100 focus:border-amber-400 focus:bg-white outline-none rounded-xl px-4 py-2.5 text-sm font-medium transition-all text-slate-700 shadow-sm resize-y"></textarea>
               <div id="insightCounterBox" class="state-empty mt-2 border rounded-xl px-3 py-2 text-xs font-bold flex items-center justify-between gap-2">
-                <span id="insightCounterMsg"><i class="fa-regular fa-pen-to-square"></i> Belum ada insight. Minimal 3 kalimat bertitik.</span>
+                <span id="insightCounterMsg"><i class="fa-regular fa-pen-to-square"></i> Belum ada insight. Minimal 3 kalimat (akhiri dengan . ! atau ?).</span>
                 <span id="insightCounterNum" class="whitespace-nowrap">0/3</span>
               </div>
             </div>
@@ -625,7 +625,7 @@
             <button onclick="submitDailyLog()" id="btnSubmitLog" class="w-full bg-amber-400 hover:bg-amber-500 text-amber-950 font-bold py-3.5 rounded-xl transition-all shadow-md hover:shadow-lg hover:-translate-y-0.5 flex items-center justify-center gap-2 mt-2">
               <i class="fa-solid fa-paper-plane"></i> Kirim Laporan
             </button>
-            <p id="submitGateHint" class="hidden text-center text-[11px] font-bold text-rose-600"><i class="fa-solid fa-lock"></i> Tombol terbuka setelah judul buku, penulis, jumlah halaman, jenis insight, dan insight (minimal 3 kalimat bertitik) terisi.</p>
+            <p id="submitGateHint" class="hidden text-center text-[11px] font-bold text-rose-600"><i class="fa-solid fa-lock"></i> Tombol terbuka setelah judul buku, penulis, jumlah halaman, jenis insight, dan insight (minimal 3 kalimat, akhiri dengan . ! atau ?) terisi.</p>
           </div>
 
         </div>
@@ -1246,7 +1246,7 @@
           </div>
         </div>
         <div>
-          <label for="editInsightText" class="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Insight (Min. 3 Kalimat Bertitik)</label>
+          <label for="editInsightText" class="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Insight (Min. 3 Kalimat, akhiri dengan . ! atau ?)</label>
           <textarea id="editInsightText" rows="5" oninput="updateEditCounter()" class="w-full bg-slate-50 border-2 border-slate-100 focus:border-amber-400 outline-none rounded-xl px-3.5 py-2 text-sm text-slate-700 resize-y"></textarea>
           <p id="editInsightCounter" class="text-[11px] font-bold text-slate-400 mt-1"></p>
         </div>
@@ -3112,7 +3112,7 @@
       counter.className = "text-[11px] font-bold mt-1 " + (total >= 3 ? "text-emerald-600" : "text-rose-600");
       counter.innerText = total >= 3
         ? "Terdeteksi " + total + " kalimat, status Insight."
-        : "Baru " + total + " kalimat bertitik. Kurang " + (3 - total) + " lagi.";
+        : "Baru " + total + " kalimat (diakhiri . ! atau ?). Kurang " + (3 - total) + " lagi.";
 
       const pg = parsePageRangeValues(document.getElementById('editPageStart').value, document.getElementById('editPageEnd').value);
       const info = document.getElementById('editPageInfo');
@@ -3199,7 +3199,7 @@
       else if (!author) problem = "Penulis belum diisi.";
       else if (!pg.valid) problem = "Jumlah halaman belum valid. Halaman akhir harus sama atau lebih besar dari halaman awal.";
       else if (!type) problem = "Jenis insight belum dipilih.";
-      else if (countInsightSentences(text) < 3) problem = "Insight minimal 3 kalimat dan setiap kalimat diakhiri titik.";
+      else if (countInsightSentences(text) < 3) problem = "Insight minimal 3 kalimat dan setiap kalimat diakhiri tanda titik (.), seru (!), atau tanya (?).";
       if (problem) {
         showCustomAlert("Data Belum Lengkap", problem, "fa-solid fa-pen-to-square", "text-amber-500", "bg-amber-100");
         return;
@@ -3409,10 +3409,13 @@
 
     function splitInsightSentences(text) {
       let t = String(text || "");
-      t = t.replace(/(\d)\.(?=\d)/g, "$1").replace(/\.{2,}/g, ".");
-      return t.split(".")
-        .map(function (s) { return s.replace(/\s+/g, " ").trim(); })
-        .filter(function (s) { return /[A-Za-z0-9\u00C0-\u024F]/.test(s); });
+      // Titik desimal diamankan dulu (3.5 tidak boleh terpotong, dan tetap tampil "3.5" pada kutipan)
+      t = t.replace(/(\d)\.(?=\d)/g, "$1\u0001").replace(/\.{2,}/g, ".");
+      // Potong per kalimat dan pertahankan tanda akhirnya (. ! ?)
+      const pieces = t.match(/[^.!?\u2026\u061F\uFF01\uFF1F\u3002]+[.!?\u2026\u061F\uFF01\uFF1F\u3002]*/g) || [];
+      return pieces
+        .map(function (x) { return x.replace(/\u0001/g, ".").replace(/\s+/g, " ").trim(); })
+        .filter(function (x) { return INSIGHT_LETTER_RE.test(x); });
     }
 
     function scoreQuoteSentence(sentence, type) {
@@ -3454,7 +3457,7 @@
         if (!best) return;
         let text = best.sentence;
         const next = sents[best.idx + 1];
-        if (text.length < 70 && next && !/\b(saya|aku)\b/i.test(next) && (text + ". " + next).length <= 240) text += ". " + next;
+        if (text.length < 70 && next && !/\b(saya|aku)\b/i.test(next) && (text + " " + next).length <= 240) text += (/[.!?\u2026\u061F\uFF01\uFF1F\u3002]$/.test(text) ? " " : ". ") + next;
         if (!/[.!?]$/.test(text)) text += ".";
         const key = text.toLowerCase().replace(/[^a-z0-9\u00c0-\u024f ]/g, "");
         if (seen[key]) return;
@@ -4517,19 +4520,21 @@
       document.getElementById('modalSpam').classList.add('hidden');
     }
 
-    // ===== Pendeteksi kalimat insight (hanya berdasarkan tanda titik) =====
+    // ===== Pendeteksi kalimat insight (akhir kalimat: titik, tanda seru, atau tanda tanya) =====
+    // Penanda akhir kalimat: . ! ? serta … ؟ ！ ？ 。 ; deretan seperti "...", "?!", "!!!" dihitung satu.
+    const INSIGHT_END_RE = /[.!?\u2026\u061F\uFF01\uFF1F\u3002]+/;
+    const INSIGHT_LETTER_RE = /[A-Za-z0-9\u00C0-\u024F\u0600-\u06FF]/;
+
     function countInsightSentences(text) {
       if (!text) return 0;
       let t = String(text);
-      // Titik desimal (contoh 3.5) bukan akhir kalimat
+      // Titik desimal/ribuan (contoh 3.5 atau 10.000) bukan akhir kalimat
       t = t.replace(/(\d)\.(?=\d)/g, "$1");
-      // Titik beruntun (...) dihitung satu titik
-      t = t.replace(/\.{2,}/g, ".");
-      const parts = t.split(".");
-      parts.pop(); // bagian terakhir tidak diakhiri titik
+      const parts = t.split(INSIGHT_END_RE);
+      parts.pop(); // bagian terakhir tidak diakhiri penanda akhir kalimat
       let count = 0;
       for (let i = 0; i < parts.length; i++) {
-        if (/[A-Za-z0-9\u00C0-\u024F]/.test(parts[i])) count++;
+        if (INSIGHT_LETTER_RE.test(parts[i])) count++;
       }
       return count;
     }
@@ -4554,11 +4559,11 @@
         msg.innerHTML = '<i class="fa-solid fa-circle-info"></i> Insight tidak wajib untuk status ini.';
       } else if (area.value.trim() === "") {
         box.classList.add('state-empty');
-        msg.innerHTML = '<i class="fa-regular fa-pen-to-square"></i> Belum ada insight. Minimal 3 kalimat bertitik.';
+        msg.innerHTML = '<i class="fa-regular fa-pen-to-square"></i> Belum ada insight. Minimal 3 kalimat (akhiri dengan . ! atau ?).';
       } else if (total < 3) {
         box.classList.add('state-short');
         area.classList.add('is-short');
-        msg.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> Belum cukup. Kurang ' + (3 - total) + ' kalimat lagi (akhiri dengan titik). Terdeteksi: Tidak Insight.';
+        msg.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> Belum cukup. Kurang ' + (3 - total) + ' kalimat lagi (akhiri dengan . ! atau ?). Terdeteksi: Tidak Insight.';
       } else {
         box.classList.add('state-ok');
         area.classList.add('is-ok');
@@ -4614,7 +4619,7 @@
         } else if (!getPageRangeInfo().valid) {
           showCustomAlert("Jumlah Halaman Belum Valid", "Isi halaman awal dan halaman akhir dengan benar. Halaman akhir harus sama atau lebih besar dari halaman awal.", "fa-solid fa-book-open", "text-amber-500", "bg-amber-100");
         } else {
-          showCustomAlert("Insight Belum Cukup", "Tulis minimal 3 kalimat insight dan akhiri setiap kalimat dengan tanda titik sebelum mengirim laporan.", "fa-solid fa-pen-to-square", "text-amber-500", "bg-amber-100");
+          showCustomAlert("Insight Belum Cukup", "Tulis minimal 3 kalimat insight dan akhiri setiap kalimat dengan tanda titik (.), seru (!), atau tanya (?) sebelum mengirim laporan.", "fa-solid fa-pen-to-square", "text-amber-500", "bg-amber-100");
         }
         return;
       }
