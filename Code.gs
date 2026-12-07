@@ -1,8 +1,37 @@
 /**
  * NEXT PAGE CHALLENGE (NPC) by PABOBA
- * File: Code.gs (Google Apps Script Backend - HIGH PERFORMANCE OPTIMIZED)
- * Deskripsi: Mengelola penyimpanan database terpusat secara aman, cepat, dan real-time.
+ * File: Code.gs (Google Apps Script Backend - ANTI LOST-UPDATE VERSION)
+ *
+ * Perubahan utama dibanding versi lama:
+ *  1. Semua baca & tulis database memakai LockService (tidak ada baca saat sedang menulis).
+ *  2. Laporan DIGABUNG per-id (merge), bukan ditimpa total oleh state klien yang mungkin basi.
+ *  3. Pola "tulis dulu, baru hapus sisa" (tidak ada momen sheet kosong).
+ *  4. Aksi baru addLaporan: tambah 1 baris laporan secara atomik.
+ *  5. Kolom teks (id/date/time/pageRange/dll) diformat teks agar tidak berubah jadi tanggal/formula.
+ *  6. getDatabase tidak lagi menelan error (dulu mengembalikan data kosong -> klien menimpa database).
+ *  7. Log auto-absen ganda (tanggal+nama sama) dibersihkan di server.
+ *
+ * VERSI INI COCOK DENGAN index_1.html (sinkronisasi berbasis operasi):
+ *  - action=version          -> versi data (klien baca penuh hanya jika versi berubah)
+ *  - POST action="ops"       -> operasi laporan: add | update | delete | clear | absen
+ *  - save dengan skipLaporan -> sheet Laporan TIDAK disentuh (laporan hanya lewat ops)
+ *
+ * FIX TAMBAHAN:
+ *  - Edit manual di Google Sheets ikut menaikkan versi data (jalankan setupAutoVersionTriggers() SEKALI).
+ *  - HP (Partners) digabung 3 arah (base -> incoming -> server) berbasis SELISIH, bukan ditimpa.
+ *    Dua perangkat yang memotong HP bersamaan akan terjumlah. Klien mengirim partnersBase + saveId.
+ *
+ * CATATAN: listBatches(), loadBatch(id), dan backupBatchCore_() ada di Backup.gs
+ * (file terpisah). Jangan didefinisikan ulang di sini.
  */
+
+// ===== PENGATURAN JEJAK & BATAS WAKTU ALPA =====
+const ABSEN_JAM_WIB = 22;        // alpa otomatis baru boleh dicatat mulai jam ini (WIB, jam SERVER)
+const ABSEN_GRACE_MENIT = 3;     // masa tenggang untuk laporan yang tertunda karena koneksi (0 = tanpa tenggang)
+const AUDIT_SHEET = "JejakLaporan";
+const AUDIT_HEAD = ["waktuServer (WIB)", "aksi", "idLaporan", "tanggal", "nama", "statusSebelum", "statusSesudah", "detail", "perangkat", "selisihJamPerangkat (detik)", "dataSebelum (JSON)"];
+
+const LAPORAN_HEAD = ["id", "date", "name", "status", "insight", "time", "insightText", "bookTitle", "pageRange", "author", "insightType", "editCount"];
 
 function jsonOutput(obj) {
   return ContentService
@@ -20,7 +49,15 @@ function doGet(e) {
 
   if (action === "load") {
     try {
-      return jsonOutput({ ok: true, data: getDatabase() });
+      return jsonOutput({ ok: true, data: getDatabase() }); // getDatabase sudah ber-lock
+    } catch (err) {
+      return jsonOutput({ ok: false, error: String(err) });
+    }
+  }
+
+  if (action === "version") {
+    try {
+      return jsonOutput({ ok: true, data: { version: getDataVersion() } });
     } catch (err) {
       return jsonOutput({ ok: false, error: String(err) });
     }
@@ -54,14 +91,15 @@ function doGet(e) {
 }
 
 /**
- * doPost:
- *  - body JSON (dikirim sebagai text/plain): { action: "save", state: {...} }
- *  - dilindungi LockService agar dua penyimpanan bersamaan tidak saling menimpa
+ * doPost: dilindungi LockService agar penyimpanan bersamaan tidak saling menimpa.
+ *  - { action: "save", state: {...} }
+ *  - { action: "addLaporan", log: {...} }
+ *  - { action: "backupBatch", ... }
  */
 function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
-    lock.waitLock(25000);
+    lock.waitLock(28000);
 
     const raw = e && e.postData ? e.postData.contents : "";
     const body = JSON.parse(raw || "{}");
@@ -69,6 +107,15 @@ function doPost(e) {
     if (body.action === "backupBatch" && body.state) {
       const result = backupBatchCore_(body.state, body.batchName, body.archiveLaporan);
       return jsonOutput({ ok: true, data: result });
+    }
+
+    if (body.action === "ops" && Array.isArray(body.ops)) {
+      return jsonOutput({ ok: true, data: applyOpsCore_(body.ops, body.meta) });
+    }
+
+    if (body.action === "addLaporan" && body.log) { // kompatibilitas klien lama
+      const r = applyOpsCore_([{ type: "add", log: body.log }]);
+      return jsonOutput({ ok: true, data: { added: r.applied.length > 0 } });
     }
 
     if (body.action !== "save" || !body.state) {
@@ -81,7 +128,7 @@ function doPost(e) {
       return jsonOutput({ ok: false, error: "Struktur data tidak lengkap" });
     }
 
-    saveStateToSheet(st);
+    saveStateCore_(st);
     return jsonOutput({ ok: true });
   } catch (err) {
     return jsonOutput({ ok: false, error: String(err) });
@@ -89,6 +136,78 @@ function doPost(e) {
     try { lock.releaseLock(); } catch (x) {}
   }
 }
+
+/* ===================== FUNGSI PUBLIK (google.script.run) ===================== */
+
+function getDatabase() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    return getDatabaseCore_();
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
+}
+
+function saveStateToSheet(state) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    return saveStateCore_(state);
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
+}
+
+function applyLogOps(ops, meta) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    return applyOpsCore_(ops, meta);
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
+}
+
+// Versi data: ringan, tanpa lock (hanya membaca satu properti)
+function getDataVersion() {
+  const props = PropertiesService.getScriptProperties();
+  let v = props.getProperty("DATA_VERSION");
+  if (!v) {
+    v = Utilities.getUuid();
+    props.setProperty("DATA_VERSION", v);
+  }
+  return v;
+}
+
+function bumpDataVersion_() {
+  PropertiesService.getScriptProperties().setProperty("DATA_VERSION", Utilities.getUuid());
+}
+
+/* ===================== TRIGGER: EDIT MANUAL DI SHEETS ===================== */
+
+/**
+ * JALANKAN SEKALI secara manual dari editor Apps Script (pilih fungsi ini lalu Run, setujui izin).
+ * Setelah itu, setiap edit manual di Google Sheets menaikkan versi data sehingga
+ * semua perangkat otomatis membaca ulang data. Perubahan oleh script ini sendiri
+ * tidak memicu trigger (aman, tidak ada loop).
+ */
+function setupAutoVersionTriggers() {
+  const ss = getSpreadsheetRobust();
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === "onSheetChangedBumpVersion") ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger("onSheetChangedBumpVersion").forSpreadsheet(ss).onEdit().create();
+  ScriptApp.newTrigger("onSheetChangedBumpVersion").forSpreadsheet(ss).onChange().create();
+  bumpDataVersion_();
+  return "Trigger terpasang";
+}
+
+function onSheetChangedBumpVersion(e) {
+  bumpDataVersion_();
+}
+
+/* ===================== HELPER ===================== */
 
 function formatDateString(val) {
   if (val instanceof Date) {
@@ -100,16 +219,390 @@ function formatDateString(val) {
 function getSpreadsheetRobust() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   if (ss) return ss;
-  
+
   const id = PropertiesService.getScriptProperties().getProperty("SPREADSHEET_ID");
   if (id) {
     return SpreadsheetApp.openById(id);
   }
-  
+
   throw new Error("Spreadsheet tidak terdeteksi! Pastikan script ini dibuat dari dalam Google Sheets.");
 }
 
-function getDatabase() {
+/**
+ * Tulis baris ke sheet: TULIS DULU, baru hapus sisa baris/kolom lama.
+ * Semua baris harus berlebar sama (numCols).
+ */
+function writeSheetRows_(sheet, rows, numCols) {
+  if (rows.length) {
+    sheet.getRange(1, 1, rows.length, numCols).setValues(rows);
+  }
+  const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), numCols);
+  if (lastRow > rows.length) {
+    sheet.getRange(rows.length + 1, 1, lastRow - rows.length, lastCol).clearContent();
+  }
+  if (sheet.getLastColumn() > numCols && rows.length) {
+    sheet.getRange(1, numCols + 1, rows.length, sheet.getLastColumn() - numCols).clearContent();
+  }
+}
+
+function laporanToRow_(l) {
+  return [
+    String(l.id), String(l.date || ""), l.name || "", l.status || "", l.insight || "", String(l.time || ""),
+    l.insightText || "", l.bookTitle || "", l.pageRange || "", l.author || "",
+    l.insightType || "", Number(l.editCount) || 0
+  ];
+}
+
+// Normalisasi baris yang dibaca dari sheet (legacy: sel bisa berupa Date)
+function normalizeLaporanRow_(r) {
+  const tz = Session.getScriptTimeZone();
+  const row = r.slice(0, LAPORAN_HEAD.length);
+  row[0] = String(row[0]);
+  row[1] = row[1] instanceof Date ? formatDateString(row[1]) : String(row[1] || "");
+  row[5] = row[5] instanceof Date ? Utilities.formatDate(row[5], tz, "HH:mm") : String(row[5] || "");
+  row[8] = row[8] instanceof Date ? "" : String(row[8] || "");
+  for (let i = 0; i < row.length; i++) {
+    if (row[i] === null || row[i] === undefined) row[i] = "";
+  }
+  row[11] = Number(row[11]) || 0;
+  return row;
+}
+
+function readLaporanRows_(sheet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  return sheet.getRange(2, 1, lastRow - 1, LAPORAN_HEAD.length).getValues()
+    .filter(r => r[0] !== "" && r[0] !== null)
+    .map(normalizeLaporanRow_);
+}
+
+// Buang log auto-absen ganda (tanggal + nama sama). Laporan asli tidak pernah disentuh.
+function dedupeAutoLogs_(rows) {
+  const seenAuto = {};
+  return rows.filter(r => {
+    const isAuto = String(r[3]) === "Tidak Laporan" && String(r[4]) === "Tidak Insight" && String(r[5]) === "22:00 WIB";
+    if (!isAuto) return true;
+    const key = r[1] + "|" + r[2];
+    if (seenAuto[key]) return false;
+    seenAuto[key] = true;
+    return true;
+  });
+}
+
+function getOrCreateLaporanSheet_(ss) {
+  let sh = ss.getSheetByName("Laporan");
+  if (!sh) {
+    sh = ss.insertSheet("Laporan");
+    sh.getRange(1, 1, 1, LAPORAN_HEAD.length).setValues([LAPORAN_HEAD]);
+  }
+  return sh;
+}
+
+/* ===================== PARTNERS (HP) : GABUNG 3 ARAH ===================== */
+
+function toBool_(v) {
+  if (v === true || v === "true" || v === "TRUE") return true;
+  if (v === false || v === "false" || v === "FALSE") return false;
+  return !!v;
+}
+
+function teamKey_(t) {
+  return [t.type, t.name1, t.name2].map(x => String(x === undefined || x === null ? "" : x)).join("|");
+}
+
+function readPartners_(sheet) {
+  const data = sheet.getDataRange().getValues();
+  if (!data.length) return [];
+  const notesIdx = data[0].indexOf("notes");
+  const out = [];
+  for (let i = 1; i < data.length; i++) {
+    if (!data[i][0]) continue;
+    out.push({
+      type: data[i][0],
+      name1: data[i][1],
+      name2: data[i][2],
+      hp: Number(data[i][3]) || 0,
+      active: toBool_(data[i][4]),
+      notes: notesIdx !== -1 ? String(data[i][notesIdx] === undefined ? "" : data[i][notesIdx]) : ""
+    });
+  }
+  return out;
+}
+
+/**
+ * current  = isi sheet Partners saat ini (kebenaran server)
+ * base     = partners yang terakhir dibaca/disimpan klien
+ * incoming = partners di klien sekarang
+ * Hanya PERUBAHAN klien (incoming vs base) yang diterapkan ke current:
+ *  - hp     : selisih (incoming - base) dijumlahkan ke hp server; reset ke 0 bersifat absolut
+ *  - active / notes : dipakai jika klien mengubahnya
+ *  - tim baru dari klien ditambahkan; tim yang dihapus klien dibuang
+ *  - tim milik perubahan perangkat lain dipertahankan
+ */
+function mergePartners_(current, base, incoming) {
+  const map = arr => { const m = {}; arr.forEach(t => { m[teamKey_(t)] = t; }); return m; };
+  const baseMap = map(base), incMap = map(incoming), curMap = map(current);
+  const result = [];
+
+  current.forEach(c => {
+    const k = teamKey_(c);
+    const b = baseMap[k], inc = incMap[k];
+    if (b && !inc) return;                 // dihapus oleh klien
+    if (b && inc) {
+      const m = Object.assign({}, c);
+      const bh = Number(b.hp) || 0, ih = Number(inc.hp) || 0, ch = Number(c.hp) || 0;
+      if (ih !== bh) {
+        if (ih === 0 && bh !== 0) {
+          m.hp = 0;                        // Reset HP = nilai absolut
+        } else {
+          let v = ch + (ih - bh);
+          if (ih <= 0 && v > 0) v = 0;
+          m.hp = v;
+        }
+      }
+      if (toBool_(inc.active) !== toBool_(b.active)) m.active = toBool_(inc.active);
+      if (String(inc.notes || "") !== String(b.notes || "")) m.notes = inc.notes || "";
+      result.push(m);
+      return;
+    }
+    result.push(c);                        // tim tidak dikenal klien (dari perangkat lain)
+  });
+
+  incoming.forEach(t => {
+    const k = teamKey_(t);
+    if (!curMap[k] && !baseMap[k]) {       // tim baru dibuat klien
+      result.push({
+        type: t.type, name1: t.name1, name2: t.name2,
+        hp: Number(t.hp) || 0, active: toBool_(t.active), notes: t.notes || ""
+      });
+    }
+    // ada di base tapi hilang di server = dihapus perangkat lain -> tidak dihidupkan lagi
+  });
+
+  return result;
+}
+
+/* ===================== OPERASI LAPORAN (ATOMIK, DI BAWAH LOCK) ===================== */
+
+/**
+ * ops: [{type:"add", log}, {type:"update", log}, {type:"delete", id},
+ *       {type:"clear"}, {type:"absen", log}]
+ * Mengembalikan { applied: [id...], skipped: [id...] }
+ *  - add    : id sudah ada -> dianggap berhasil (aman untuk retry);
+ *             status "Laporan" ganda (tanggal+nama sama) -> skipped
+ *  - absen  : hanya dicatat jika belum ada baris apa pun untuk tanggal+nama itu
+ *  - update : mengganti baris dengan id sama (tidak ada -> skipped)
+ *  - delete : hapus baris dengan id itu
+ *  - clear  : kosongkan seluruh laporan
+ */
+function applyOpsCore_(ops, meta) {
+  if (!Array.isArray(ops)) throw new Error("Operasi tidak valid");
+  const ss = getSpreadsheetRobust();
+  const sheet = getOrCreateLaporanSheet_(ss);
+
+  let rows = readLaporanRows_(sheet);
+  const newRows = [];
+  let rewrite = false;
+  const applied = [];
+  const skipped = [];
+  const audit = [];
+  const earlyNames = [];
+  const now = wibNow_();
+
+  const hasId = id => rows.some(r => r[0] === id);
+  const addRow = row => { rows.push(row); newRows.push(row); };
+  const isAuto = r => String(r[3]) === "Tidak Laporan" && String(r[4]) === "Tidak Insight" && String(r[5]) === "22:00 WIB";
+
+  ops.forEach(op => {
+    if (!op || !op.type) return;
+
+    if (op.type === "clear") {
+      audit.push({ aksi: "CLEAR", detail: rows.length + " baris laporan dikosongkan" });
+      rows = [];
+      newRows.length = 0;
+      rewrite = true;
+      return;
+    }
+
+    if (op.type === "delete") {
+      const id = String(op.id);
+      const old = rows.find(r => r[0] === id);
+      if (old) {
+        audit.push({ aksi: "DELETE", id: id, tanggal: old[1], nama: old[2], sebelum: old[3], detail: "Laporan dihapus", data: JSON.stringify(old) });
+        rows = rows.filter(r => r[0] !== id);
+        rewrite = true;
+      }
+      applied.push(id);
+      return;
+    }
+
+    if (!op.log || op.log.id === undefined || op.log.id === null || op.log.id === "") return;
+    const row = laporanToRow_(op.log);
+    const id = row[0];
+
+    if (op.type === "add") {
+      if (hasId(id)) { applied.push(id); return; }
+      const dupReport = row[3] === "Laporan" &&
+        rows.some(r => r[1] === row[1] && r[2] === row[2] && r[3] === "Laporan");
+      if (dupReport) {
+        skipped.push(id);
+        audit.push({ aksi: "ADD_DITOLAK_DUPLIKAT", id: id, tanggal: row[1], nama: row[2], sesudah: row[3], detail: "Sudah ada laporan untuk tanggal dan nama yang sama" });
+        return;
+      }
+      const autoRow = row[3] === "Laporan" && rows.find(r => r[1] === row[1] && r[2] === row[2] && isAuto(r));
+      addRow(row);
+      applied.push(id);
+      audit.push({
+        aksi: autoRow ? "ADD_SETELAH_ABSEN" : "ADD", id: id, tanggal: row[1], nama: row[2], sesudah: row[3],
+        detail: (autoRow ? "PERIKSA: laporan masuk setelah alpa otomatis tercatat (HP mungkin sudah terpotong). " : "") +
+                "jam laporan di perangkat: " + row[5]
+      });
+    } else if (op.type === "absen") {
+      if (hasId(id)) { applied.push(id); return; }
+      const exists = rows.some(r => r[1] === row[1] && r[2] === row[2]);
+      if (exists) { skipped.push(id); return; }
+      if (!absenAllowed_(row[1], now)) {            // belum waktunya: JANGAN dicatat
+        skipped.push(id);
+        earlyNames.push(row[2]);
+        return;
+      }
+      addRow(row);
+      applied.push(id);
+      audit.push({ aksi: "ABSEN", id: id, tanggal: row[1], nama: row[2], sesudah: "Tidak Laporan", detail: "Alpa otomatis dicatat server pada " + now.stamp + " WIB" });
+    } else if (op.type === "update") {
+      const idx = rows.findIndex(r => r[0] === id);
+      if (idx < 0) { skipped.push(id); return; }
+      const old = rows[idx];
+      const changed = [];
+      LAPORAN_HEAD.forEach((h, i) => { if (String(old[i]) !== String(row[i])) changed.push(h); });
+      rows[idx] = row;
+      rewrite = true;
+      applied.push(id);
+      if (changed.length) {
+        audit.push({
+          aksi: old[3] !== row[3] ? "UPDATE_STATUS_BERUBAH" : "UPDATE", id: id, tanggal: row[1], nama: row[2],
+          sebelum: old[3], sesudah: row[3], detail: "kolom berubah: " + changed.join(", "), data: JSON.stringify(old)
+        });
+      }
+    }
+  });
+
+  if (rewrite) {
+    rows.sort((a, b) => Number(b[0]) - Number(a[0]));
+    sheet.getRange(1, 1, Math.max(sheet.getMaxRows(), rows.length + 1), LAPORAN_HEAD.length).setNumberFormat("@");
+    writeSheetRows_(sheet, [LAPORAN_HEAD].concat(rows), LAPORAN_HEAD.length);
+  } else if (newRows.length) {
+    const startRow = Math.max(sheet.getLastRow(), 1) + 1;
+    const rng = sheet.getRange(startRow, 1, newRows.length, LAPORAN_HEAD.length);
+    rng.setNumberFormat("@");
+    rng.setValues(newRows);
+  }
+
+  // Alpa yang ditolak karena belum waktunya: satu catatan ringkas (dibatasi 1x per 10 menit agar tidak membanjiri jejak)
+  const early = earlyNames.length > 0;
+  if (early) {
+    try {
+      const cache = CacheService.getScriptCache();
+      if (!cache.get("early_logged")) {
+        cache.put("early_logged", "1", 600);
+        audit.push({
+          aksi: "ABSEN_DITOLAK_BELUM_WAKTU", nama: earlyNames.slice(0, 8).join(", ") + (earlyNames.length > 8 ? " (+" + (earlyNames.length - 8) + ")" : ""),
+          detail: "Perangkat meminta alpa pada " + now.stamp + " WIB (jam server). Batas: " + ABSEN_JAM_WIB + ":00 + " + ABSEN_GRACE_MENIT + " menit. Jam perangkat kemungkinan maju atau salah."
+        });
+      }
+    } catch (e) {}
+  }
+
+  appendAudit_(audit, meta);
+  if (rewrite || newRows.length) bumpDataVersion_();
+  return { applied: applied, skipped: skipped, early: early, serverTime: now.stamp };
+}
+
+/* ===================== JEJAK (AUDIT TRAIL) & WAKTU ===================== */
+
+function wibNow_() {
+  const d = new Date();
+  const date = Utilities.formatDate(d, "Asia/Jakarta", "yyyy-MM-dd");
+  const hms = Utilities.formatDate(d, "Asia/Jakarta", "HH:mm:ss");
+  const p = hms.split(":").map(Number);
+  return { date: date, minutes: p[0] * 60 + p[1], stamp: date + " " + hms };
+}
+
+// Alpa otomatis hanya sah untuk tanggal yang sudah lewat, atau hari ini setelah jam batas (jam SERVER, WIB)
+function absenAllowed_(dateStr, now) {
+  const d = String(dateStr);
+  if (d < now.date) return true;
+  if (d > now.date) return false;
+  return now.minutes >= ABSEN_JAM_WIB * 60 + ABSEN_GRACE_MENIT;
+}
+
+function getAuditSheet_(ss) {
+  let sh = ss.getSheetByName(AUDIT_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(AUDIT_SHEET);
+    sh.getRange(1, 1, 1, AUDIT_HEAD.length).setValues([AUDIT_HEAD]);
+    try { sh.setFrozenRows(1); } catch (e) {}
+  }
+  return sh;
+}
+
+// Hanya menambah baris di bawah. Kegagalan mencatat jejak TIDAK boleh menggagalkan laporan.
+function appendAudit_(entries, meta) {
+  if (!entries || !entries.length) return;
+  try {
+    const ss = getSpreadsheetRobust();
+    const sh = getAuditSheet_(ss);
+    const stamp = wibNow_().stamp;
+    const device = meta && meta.clientId ? String(meta.clientId) : "-";
+    let skew = "";
+    if (meta && meta.clientTimeMs) skew = Math.round((Number(meta.clientTimeMs) - Date.now()) / 1000);
+    const out = entries.map(e => [
+      stamp, e.aksi, e.id || "", e.tanggal || "", e.nama || "", e.sebelum || "", e.sesudah || "",
+      String(e.detail || "").slice(0, 2000), device, skew, e.data ? String(e.data).slice(0, 40000) : ""
+    ]);
+    const start = Math.max(sh.getLastRow(), 1) + 1;
+    const rng = sh.getRange(start, 1, out.length, AUDIT_HEAD.length);
+    rng.setNumberFormat("@");
+    rng.setValues(out);
+  } catch (err) {
+    Logger.log("Gagal menulis jejak: " + err);
+  }
+}
+
+/**
+ * Pulihkan laporan dari jejak (jalankan manual dari editor Apps Script):
+ *   pulihkanLaporanDariJejak("1717000000000")   <- isi idLaporan dari sheet JejakLaporan
+ * Mengembalikan laporan ke kondisi SEBELUM perubahan/penghapusan terakhir yang tercatat.
+ */
+function pulihkanLaporanDariJejak(idLaporan) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    const ss = getSpreadsheetRobust();
+    const sh = ss.getSheetByName(AUDIT_SHEET);
+    if (!sh) throw new Error("Sheet " + AUDIT_SHEET + " belum ada");
+    const data = sh.getDataRange().getValues();
+    let before = null;
+    for (let i = data.length - 1; i >= 1; i--) {
+      if (String(data[i][2]) === String(idLaporan) && data[i][10]) { before = JSON.parse(data[i][10]); break; }
+    }
+    if (!before) throw new Error("Tidak ada rekaman 'dataSebelum' untuk id " + idLaporan);
+    const log = {};
+    LAPORAN_HEAD.forEach((h, i) => { log[h] = before[i]; });
+    const current = readLaporanRows_(getOrCreateLaporanSheet_(ss));
+    const exists = current.some(r => r[0] === String(idLaporan));
+    const res = applyOpsCore_([{ type: exists ? "update" : "add", log: log }], { clientId: "PEMULIHAN-MANUAL" });
+    appendAudit_([{ aksi: "PULIH", id: String(idLaporan), tanggal: log.date, nama: log.name, sesudah: log.status, detail: "Dipulihkan dari jejak" }], { clientId: "PEMULIHAN-MANUAL" });
+    return res;
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
+}
+
+/* ===================== BACA DATABASE ===================== */
+
+function getDatabaseCore_() {
   const ss = getSpreadsheetRobust();
   const db = {
     participants: [],
@@ -118,201 +611,226 @@ function getDatabase() {
     piketPj: [],
     securityPin: "123456",
     startDate: "2026-05-01",
-    endDate: "2026-05-31"
+    endDate: "2026-05-31",
+    version: getDataVersion()
   };
 
-  try {
-    // 1. Ambil atau Inisialisasi Sheet "Peserta"
-    let sheetPeserta = ss.getSheetByName("Peserta");
-    if (!sheetPeserta) {
-      sheetPeserta = ss.insertSheet("Peserta");
-      sheetPeserta.appendRow(["Nama Peserta"]);
-      const defaultNames = [
-        "Fatih", "Devi", "Miah", "Ida", "Vina", "Septi", "Rii", "Wari", "Nurjanah", "Yola", 
-        "Umi", "Annisa", "Salma", "Rezki", "Azmi", "Bii", "Chairunnisa", "Mawar", "Suro", "Nuha", 
-        "Immaduddin", "Hikma", "Fadhilah", "Dino", "Emmy", "Icca", "Umy", "Eka", "Izzah", "Mimi", 
-        "Agung", "Dimas", "Jirfani", "Indra", "Dian", "Anita", "Sukarini", "Kartika", "Hasanah", 
-        "Amelia", "Putri", "Idha Sasongko", "Muslimah Annisa", "Fajriy", "Dindsan", "Aqilah", "Nur", 
-        "Melly", "Dika Septiamy"
-      ];
-      defaultNames.forEach(name => sheetPeserta.appendRow([name]));
-    }
-    const dataPeserta = sheetPeserta.getDataRange().getValues();
-    for (let i = 1; i < dataPeserta.length; i++) {
-      if (dataPeserta[i][0]) db.participants.push(dataPeserta[i][0]);
-    }
+  // Error TIDAK ditelan: biar klien tahu gagal, bukan menerima data kosong lalu menimpa database.
 
-    // 2. Ambil atau Inisialisasi Sheet "Laporan"
-    let sheetLaporan = ss.getSheetByName("Laporan");
-    if (!sheetLaporan) {
-      sheetLaporan = ss.insertSheet("Laporan");
-      sheetLaporan.appendRow(["id", "date", "name", "status", "insight", "time", "insightText", "bookTitle", "pageRange", "author", "insightType", "editCount"]);
-    }
-    const dataLaporan = sheetLaporan.getDataRange().getValues();
-    for (let i = 1; i < dataLaporan.length; i++) {
-      if (dataLaporan[i][0]) {
-        db.laporan.push({
-          id: dataLaporan[i][0],
-          date: formatDateString(dataLaporan[i][1]),
-          name: dataLaporan[i][2],
-          status: dataLaporan[i][3],
-          insight: dataLaporan[i][4],
-          time: dataLaporan[i][5],
-          insightText: dataLaporan[i][6] ? String(dataLaporan[i][6]) : "",
-          bookTitle: dataLaporan[i][7] ? String(dataLaporan[i][7]) : "",
-          pageRange: (dataLaporan[i][8] && !(dataLaporan[i][8] instanceof Date)) ? String(dataLaporan[i][8]) : "",
-          author: dataLaporan[i][9] ? String(dataLaporan[i][9]) : "",
-          insightType: dataLaporan[i][10] ? String(dataLaporan[i][10]) : "",
-          editCount: Number(dataLaporan[i][11]) || 0
-        });
+  // 1. Sheet "Peserta"
+  let sheetPeserta = ss.getSheetByName("Peserta");
+  if (!sheetPeserta) {
+    sheetPeserta = ss.insertSheet("Peserta");
+    sheetPeserta.appendRow(["Nama Peserta"]);
+    const defaultNames = [
+      "Fatih", "Devi", "Miah", "Ida", "Vina", "Septi", "Rii", "Wari", "Nurjanah", "Yola",
+      "Umi", "Annisa", "Salma", "Rezki", "Azmi", "Bii", "Chairunnisa", "Mawar", "Suro", "Nuha",
+      "Immaduddin", "Hikma", "Fadhilah", "Dino", "Emmy", "Icca", "Umy", "Eka", "Izzah", "Mimi",
+      "Agung", "Dimas", "Jirfani", "Indra", "Dian", "Anita", "Sukarini", "Kartika", "Hasanah",
+      "Amelia", "Putri", "Idha Sasongko", "Muslimah Annisa", "Fajriy", "Dindsan", "Aqilah", "Nur",
+      "Melly", "Dika Septiamy"
+    ];
+    defaultNames.forEach(name => sheetPeserta.appendRow([name]));
+  }
+  const dataPeserta = sheetPeserta.getDataRange().getValues();
+  for (let i = 1; i < dataPeserta.length; i++) {
+    if (dataPeserta[i][0]) db.participants.push(dataPeserta[i][0]);
+  }
+
+  // 2. Sheet "Laporan"
+  const sheetLaporan = getOrCreateLaporanSheet_(ss);
+  const rowsLaporan = dedupeAutoLogs_(readLaporanRows_(sheetLaporan));
+  rowsLaporan.forEach(r => {
+    db.laporan.push({
+      id: Number(r[0]),
+      date: r[1],
+      name: r[2],
+      status: r[3],
+      insight: r[4],
+      time: r[5],
+      insightText: r[6] ? String(r[6]) : "",
+      bookTitle: r[7] ? String(r[7]) : "",
+      pageRange: r[8] ? String(r[8]) : "",
+      author: r[9] ? String(r[9]) : "",
+      insightType: r[10] ? String(r[10]) : "",
+      editCount: Number(r[11]) || 0
+    });
+  });
+  db.laporan.sort((a, b) => b.id - a.id);
+
+  // 3. Sheet "Partners"
+  let sheetPartners = ss.getSheetByName("Partners");
+  if (!sheetPartners) {
+    sheetPartners = ss.insertSheet("Partners");
+    sheetPartners.appendRow(["type", "name1", "name2", "hp", "active", "notes"]);
+  }
+  db.partners = readPartners_(sheetPartners);
+
+  // 4. Sheet "Piket"
+  let sheetPiket = ss.getSheetByName("Piket");
+  if (!sheetPiket) {
+    sheetPiket = ss.insertSheet("Piket");
+    sheetPiket.appendRow(["id", "date", "day", "name"]);
+  }
+  const dataPiket = sheetPiket.getDataRange().getValues();
+  const headersPiket = dataPiket[0];
+  const hasDateCol = headersPiket.indexOf("date") !== -1;
+
+  for (let i = 1; i < dataPiket.length; i++) {
+    if (dataPiket[i][0]) {
+      let dateVal = "";
+      let dayVal = "";
+      let nameVal = "";
+      if (hasDateCol) {
+        dateVal = formatDateString(dataPiket[i][headersPiket.indexOf("date")]);
+        dayVal = dataPiket[i][headersPiket.indexOf("day")];
+        nameVal = dataPiket[i][headersPiket.indexOf("name")];
+      } else {
+        dayVal = dataPiket[i][1];
+        nameVal = dataPiket[i][2];
       }
+      db.piketPj.push({
+        id: dataPiket[i][0],
+        date: dateVal,
+        day: dayVal,
+        name: nameVal
+      });
     }
+  }
 
-    // 3. Ambil atau Inisialisasi Sheet "Partners"
-    let sheetPartners = ss.getSheetByName("Partners");
-    if (!sheetPartners) {
-      sheetPartners = ss.insertSheet("Partners");
-      sheetPartners.appendRow(["type", "name1", "name2", "hp", "active", "notes"]);
-    }
-    const dataPartners = sheetPartners.getDataRange().getValues();
-    const headersPartners = dataPartners[0];
-    const hasNotesCol = headersPartners.indexOf("notes") !== -1;
-
-    for (let i = 1; i < dataPartners.length; i++) {
-      if (dataPartners[i][0]) {
-        db.partners.push({
-          type: dataPartners[i][0],
-          name1: dataPartners[i][1],
-          name2: dataPartners[i][2],
-          hp: Number(dataPartners[i][3]),
-          active: dataPartners[i][4] === "true" || dataPartners[i][4] === true || dataPartners[i][4] === "TRUE",
-          notes: hasNotesCol ? String(dataPartners[i][headersPartners.indexOf("notes")]) : ""
-        });
-      }
-    }
-
-    // 4. Ambil atau Inisialisasi Sheet "Piket"
-    let sheetPiket = ss.getSheetByName("Piket");
-    if (!sheetPiket) {
-      sheetPiket = ss.insertSheet("Piket");
-      sheetPiket.appendRow(["id", "date", "day", "name"]);
-    }
-    const dataPiket = sheetPiket.getDataRange().getValues();
-    const headersPiket = dataPiket[0];
-    const hasDateCol = headersPiket.indexOf("date") !== -1;
-
-    for (let i = 1; i < dataPiket.length; i++) {
-      if (dataPiket[i][0]) {
-        let dateVal = "";
-        let dayVal = "";
-        let nameVal = "";
-        if (hasDateCol) {
-          dateVal = formatDateString(dataPiket[i][headersPiket.indexOf("date")]);
-          dayVal = dataPiket[i][headersPiket.indexOf("day")];
-          nameVal = dataPiket[i][headersPiket.indexOf("name")];
-        } else {
-          dayVal = dataPiket[i][1];
-          nameVal = dataPiket[i][2];
-          dateVal = ""; 
-        }
-        db.piketPj.push({
-          id: dataPiket[i][0],
-          date: dateVal,
-          day: dayVal,
-          name: nameVal
-        });
-      }
-    }
-
-    // 5. Ambil atau Inisialisasi Sheet "Pengaturan"
-    let sheetPengaturan = ss.getSheetByName("Pengaturan");
-    if (!sheetPengaturan) {
-      sheetPengaturan = ss.insertSheet("Pengaturan");
-      sheetPengaturan.appendRow(["Kunci", "Nilai"]);
-      sheetPengaturan.appendRow(["securityPin", "123456"]);
-      sheetPengaturan.appendRow(["startDate", "2026-05-01"]);
-      sheetPengaturan.appendRow(["endDate", "2026-05-31"]);
-    }
-    const dataPengaturan = sheetPengaturan.getDataRange().getValues();
-    for (let i = 1; i < dataPengaturan.length; i++) {
-      if (dataPengaturan[i][0] === "securityPin") db.securityPin = String(dataPengaturan[i][1]);
-      if (dataPengaturan[i][0] === "startDate") db.startDate = formatDateString(dataPengaturan[i][1]);
-      if (dataPengaturan[i][0] === "endDate") db.endDate = formatDateString(dataPengaturan[i][1]);
-    }
-
-  } catch (error) {
-    Logger.log("Kesalahan saat memuat spreadsheet: " + error.toString());
+  // 5. Sheet "Pengaturan"
+  let sheetPengaturan = ss.getSheetByName("Pengaturan");
+  if (!sheetPengaturan) {
+    sheetPengaturan = ss.insertSheet("Pengaturan");
+    sheetPengaturan.appendRow(["Kunci", "Nilai"]);
+    sheetPengaturan.appendRow(["securityPin", "123456"]);
+    sheetPengaturan.appendRow(["startDate", "2026-05-01"]);
+    sheetPengaturan.appendRow(["endDate", "2026-05-31"]);
+  }
+  const dataPengaturan = sheetPengaturan.getDataRange().getValues();
+  for (let i = 1; i < dataPengaturan.length; i++) {
+    if (dataPengaturan[i][0] === "securityPin") db.securityPin = String(dataPengaturan[i][1]);
+    if (dataPengaturan[i][0] === "startDate") db.startDate = formatDateString(dataPengaturan[i][1]);
+    if (dataPengaturan[i][0] === "endDate") db.endDate = formatDateString(dataPengaturan[i][1]);
   }
 
   return db;
 }
 
-function saveStateToSheet(state) {
+/* ===================== SIMPAN DATABASE ===================== */
+
+function saveStateCore_(state) {
   const ss = getSpreadsheetRobust();
-  
-  // 1. Perbarui Sheet "Peserta"
-  let sheetPeserta = ss.getSheetByName("Peserta") || ss.insertSheet("Peserta");
-  sheetPeserta.clearContents();
-  let rowsPeserta = [["Nama Peserta"]];
-  state.participants.forEach(name => {
-    if (name) rowsPeserta.push([name]);
-  });
-  sheetPeserta.getRange(1, 1, rowsPeserta.length, rowsPeserta[0].length).setValues(rowsPeserta);
 
-  // 2. Perbarui Sheet "Laporan"
-  let sheetLaporan = ss.getSheetByName("Laporan") || ss.insertSheet("Laporan");
-  sheetLaporan.clearContents();
-  let rowsLaporan = [["id", "date", "name", "status", "insight", "time", "insightText", "bookTitle", "pageRange", "author", "insightType", "editCount"]];
-  state.laporan.forEach(log => {
-    if (log.id) {
-      rowsLaporan.push([log.id, log.date, log.name, log.status, log.insight, log.time, log.insightText || "", log.bookTitle || "", log.pageRange || "", log.author || "", log.insightType || "", Number(log.editCount) || 0]);
+  // 1. Peserta
+  const sheetPeserta = ss.getSheetByName("Peserta") || ss.insertSheet("Peserta");
+  const rowsPeserta = [["Nama Peserta"]];
+  state.participants.forEach(name => { if (name) rowsPeserta.push([name]); });
+  writeSheetRows_(sheetPeserta, rowsPeserta, 1);
+
+  // 2. Laporan: dilewati bila klien memakai sinkronisasi operasi (skipLaporan)
+  if (!state.skipLaporan) {
+    const sheetLaporan = getOrCreateLaporanSheet_(ss);
+    const existing = readLaporanRows_(sheetLaporan);
+    const incoming = state.laporan.filter(l => l && l.id !== undefined && l.id !== null && l.id !== "").map(laporanToRow_);
+    const incomingIds = {};
+    incoming.forEach(r => { incomingIds[r[0]] = true; });
+
+    let extra = [];
+    if (Array.isArray(state.laporanBaseIds)) {
+      const baseIds = {};
+      state.laporanBaseIds.forEach(id => { baseIds[String(id)] = true; });
+      // Ada di server, tidak ada di kiriman, dan TIDAK dikenal klien = laporan baru orang lain -> pertahankan.
+      // Dikenal klien tapi tidak dikirim = memang dihapus klien -> buang.
+      extra = existing.filter(r => !incomingIds[r[0]] && !baseIds[r[0]]);
     }
-  });
-  // Kolom "pageRange" (kolom 9) dipaksa berformat teks agar "10-20" tidak berubah jadi tanggal
-  sheetLaporan.getRange(1, 9, sheetLaporan.getMaxRows(), 1).setNumberFormat("@");
-  sheetLaporan.getRange(1, 1, rowsLaporan.length, rowsLaporan[0].length).setValues(rowsLaporan);
+    // Klien versi lama (tanpa laporanBaseIds): perilaku lama (timpa), tapi laporan yang masuk
+    // via addLaporan tetap aman karena klien baru selalu mengirim baseIds.
 
-  // 3. Perbarui Sheet "Partners"
-  let sheetPartners = ss.getSheetByName("Partners") || ss.insertSheet("Partners");
-  sheetPartners.clearContents();
-  let rowsPartners = [["type", "name1", "name2", "hp", "active", "notes"]];
-  state.partners.forEach(partner => {
-    if (partner.type) {
-      rowsPartners.push([partner.type, partner.name1, partner.name2, partner.hp, String(partner.active), partner.notes || ""]);
+    let rowsLaporan = dedupeAutoLogs_(incoming.concat(extra));
+    rowsLaporan.sort((a, b) => Number(b[0]) - Number(a[0]));
+
+    sheetLaporan.getRange(1, 1, Math.max(sheetLaporan.getMaxRows(), rowsLaporan.length + 1), LAPORAN_HEAD.length)
+      .setNumberFormat("@");
+    writeSheetRows_(sheetLaporan, [LAPORAN_HEAD].concat(rowsLaporan), LAPORAN_HEAD.length);
+  }
+
+  // 3. Partners (HP): gabung 3 arah berbasis selisih, idempoten via saveId
+  const sheetPartners = ss.getSheetByName("Partners") || ss.insertSheet("Partners");
+  const cache = CacheService.getScriptCache();
+  const alreadyDone = state.saveId && cache.get("save_" + state.saveId);
+  const currentTeams = readPartners_(sheetPartners);
+  let finalTeams = currentTeams;
+
+  if (!alreadyDone) {
+    if (Array.isArray(state.partnersBase)) {
+      finalTeams = mergePartners_(currentTeams, state.partnersBase, state.partners);
+    } else if (state.partnersBase === undefined) {
+      finalTeams = state.partners;                       // klien lama: perilaku lama (timpa)
+    } else {
+      // partnersBase null = klien tidak pernah membaca server (mode lokal): jangan timpa
+      finalTeams = currentTeams.length ? currentTeams : state.partners;
     }
-  });
-  sheetPartners.getRange(1, 1, rowsPartners.length, rowsPartners[0].length).setValues(rowsPartners);
+    const rowsPartners = [["type", "name1", "name2", "hp", "active", "notes"]];
+    finalTeams.forEach(partner => {
+      if (partner.type) {
+        rowsPartners.push([partner.type, partner.name1, partner.name2, partner.hp, String(partner.active), partner.notes || ""]);
+      }
+    });
+    writeSheetRows_(sheetPartners, rowsPartners, 6);
+    if (state.saveId) cache.put("save_" + state.saveId, "1", 21600);
 
-  // 4. Perbarui Sheet "Piket"
-  let sheetPiket = ss.getSheetByName("Piket") || ss.insertSheet("Piket");
-  sheetPiket.clearContents();
-  let rowsPiket = [["id", "date", "day", "name"]];
+    // Jejak perubahan HP / status tim
+    try {
+      const auditHp = [];
+      const curMap = {};
+      currentTeams.forEach(t => { curMap[teamKey_(t)] = t; });
+      const finMap = {};
+      finalTeams.forEach(t => {
+        finMap[teamKey_(t)] = t;
+        const c = curMap[teamKey_(t)];
+        const label = t.name1 + (t.name2 && t.name2 !== "-" ? " & " + t.name2 : "");
+        if (!c) {
+          auditHp.push({ aksi: "TIM_BARU", nama: label, sesudah: "HP " + t.hp, detail: t.type });
+        } else if (Number(c.hp) !== Number(t.hp) || toBool_(c.active) !== toBool_(t.active)) {
+          auditHp.push({
+            aksi: "HP_UBAH", nama: label, sebelum: "HP " + c.hp + (toBool_(c.active) ? "" : " (gugur)"),
+            sesudah: "HP " + t.hp + (toBool_(t.active) ? "" : " (gugur)"), detail: t.notes || ""
+          });
+        }
+      });
+      currentTeams.forEach(c => {
+        if (!finMap[teamKey_(c)]) auditHp.push({ aksi: "TIM_DIHAPUS", nama: c.name1 + (c.name2 && c.name2 !== "-" ? " & " + c.name2 : ""), sebelum: "HP " + c.hp });
+      });
+      appendAudit_(auditHp, { clientId: state.clientId });
+    } catch (e) { Logger.log("Jejak HP gagal: " + e); }
+  }
+
+  // 4. Piket
+  const sheetPiket = ss.getSheetByName("Piket") || ss.insertSheet("Piket");
+  const rowsPiket = [["id", "date", "day", "name"]];
   state.piketPj.forEach(piket => {
     if (piket.id) {
       rowsPiket.push([piket.id, piket.date || "", piket.day || "", piket.name]);
     }
   });
-  sheetPiket.getRange(1, 1, rowsPiket.length, rowsPiket[0].length).setValues(rowsPiket);
+  writeSheetRows_(sheetPiket, rowsPiket, 4);
 
-  // 5. Perbarui Sheet "Pengaturan"
-  let sheetPengaturan = ss.getSheetByName("Pengaturan") || ss.insertSheet("Pengaturan");
-  sheetPengaturan.clearContents();
-  let rowsPengaturan = [
+  // 5. Pengaturan
+  const sheetPengaturan = ss.getSheetByName("Pengaturan") || ss.insertSheet("Pengaturan");
+  writeSheetRows_(sheetPengaturan, [
     ["Kunci", "Nilai"],
     ["securityPin", state.securityPin],
     ["startDate", state.startDate],
     ["endDate", state.endDate]
-  ];
-  sheetPengaturan.getRange(1, 1, rowsPengaturan.length, rowsPengaturan[0].length).setValues(rowsPengaturan);
+  ], 2);
 
-  // 6. Perbarui Sheet "Gugur" (Otomatis menyaring klan gugur & resign secara real-time)
-  let sheetGugur = ss.getSheetByName("Gugur") || ss.insertSheet("Gugur");
-  sheetGugur.clearContents();
-  let rowsGugur = [["Nama Peserta Gugur", "Status", "Keterangan"]];
-  
-  let disqNames = [];
-  state.partners.forEach(team => {
-    let isInactive = false;
+  // 6. Gugur
+  const sheetGugur = ss.getSheetByName("Gugur") || ss.insertSheet("Gugur");
+  const rowsGugur = [["Nama Peserta Gugur", "Status", "Keterangan"]];
+
+  finalTeams.forEach(team => {
+    let isInactive;
     if (team.active === false || team.active === "false" || team.active === "FALSE") {
       isInactive = true;
     } else if (team.active === true || team.active === "true" || team.active === "TRUE") {
@@ -329,27 +847,19 @@ function saveStateToSheet(state) {
         } else if (team.hp === 0) {
           reason = "Mengundurkan Diri (Resign)";
         }
-        disqNames.push({ name: team.name1, reason: reason });
+        rowsGugur.push([team.name1, "Gugur", reason]);
       }
       if (team.name2 && team.name2 !== "-") {
         let reason = "HP (Health Point) Habis / Tereliminasi Otomatis dari batch";
-        if (team.notes) {
-          reason = team.notes;
-        }
-        disqNames.push({ name: team.name2, reason: reason });
+        if (team.notes) reason = team.notes;
+        rowsGugur.push([team.name2, "Gugur", reason]);
       }
     }
   });
-  
-  disqNames.forEach(item => {
-    rowsGugur.push([item.name, "Gugur", item.reason]);
-  });
-  
-  if (rowsGugur.length > 1) {
-    sheetGugur.getRange(1, 1, rowsGugur.length, rowsGugur[0].length).setValues(rowsGugur);
-  } else {
-    sheetGugur.appendRow(["Belum ada peserta gugur", "-", "-"]);
-  }
 
+  if (rowsGugur.length === 1) rowsGugur.push(["Belum ada peserta gugur", "-", "-"]);
+  writeSheetRows_(sheetGugur, rowsGugur, 3);
+
+  bumpDataVersion_();
   return true;
 }
