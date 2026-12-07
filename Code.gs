@@ -16,6 +16,8 @@
  *  - POST action="ops"       -> operasi laporan: add | update | delete | clear | absen
  *  - save dengan skipLaporan -> sheet Laporan TIDAK disentuh (laporan hanya lewat ops)
  *
+ * HP PRIBADI: kolom Partners adj1/adj2 = penyesuaian PJ untuk name1/name2 (digabung berbasis selisih).
+ *
  * FIX TAMBAHAN:
  *  - Edit manual di Google Sheets ikut menaikkan versi data (jalankan setupAutoVersionTriggers() SEKALI).
  *  - HP (Partners) digabung 3 arah (base -> incoming -> server) berbasis SELISIH, bukan ditimpa.
@@ -315,6 +317,8 @@ function readPartners_(sheet) {
   const data = sheet.getDataRange().getValues();
   if (!data.length) return [];
   const notesIdx = data[0].indexOf("notes");
+  const adj1Idx = data[0].indexOf("adj1");
+  const adj2Idx = data[0].indexOf("adj2");
   const out = [];
   for (let i = 1; i < data.length; i++) {
     if (!data[i][0]) continue;
@@ -324,7 +328,9 @@ function readPartners_(sheet) {
       name2: data[i][2],
       hp: Number(data[i][3]) || 0,
       active: toBool_(data[i][4]),
-      notes: notesIdx !== -1 ? String(data[i][notesIdx] === undefined ? "" : data[i][notesIdx]) : ""
+      notes: notesIdx !== -1 ? String(data[i][notesIdx] === undefined ? "" : data[i][notesIdx]) : "",
+      adj1: adj1Idx !== -1 ? Number(data[i][adj1Idx]) || 0 : 0,   // penyesuaian HP pribadi name1 (PJ)
+      adj2: adj2Idx !== -1 ? Number(data[i][adj2Idx]) || 0 : 0    // penyesuaian HP pribadi name2 (PJ)
     });
   }
   return out;
@@ -363,6 +369,12 @@ function mergePartners_(current, base, incoming) {
       }
       if (toBool_(inc.active) !== toBool_(b.active)) m.active = toBool_(inc.active);
       if (String(inc.notes || "") !== String(b.notes || "")) m.notes = inc.notes || "";
+      // Penyesuaian HP pribadi: selisih dijumlahkan; reset ke 0 bersifat absolut
+      ["adj1", "adj2"].forEach(function (k) {
+        const bv = Number(b[k]) || 0, iv = Number(inc[k]) || 0, cv = Number(c[k]) || 0;
+        if (iv !== bv) m[k] = (iv === 0 && bv !== 0) ? 0 : cv + (iv - bv);
+        else m[k] = cv;
+      });
       result.push(m);
       return;
     }
@@ -374,7 +386,8 @@ function mergePartners_(current, base, incoming) {
     if (!curMap[k] && !baseMap[k]) {       // tim baru dibuat klien
       result.push({
         type: t.type, name1: t.name1, name2: t.name2,
-        hp: Number(t.hp) || 0, active: toBool_(t.active), notes: t.notes || ""
+        hp: Number(t.hp) || 0, active: toBool_(t.active), notes: t.notes || "",
+        adj1: Number(t.adj1) || 0, adj2: Number(t.adj2) || 0
       });
     }
     // ada di base tapi hilang di server = dihapus perangkat lain -> tidak dihidupkan lagi
@@ -771,13 +784,14 @@ function saveStateCore_(state) {
       // partnersBase null = klien tidak pernah membaca server (mode lokal): jangan timpa
       finalTeams = currentTeams.length ? currentTeams : state.partners;
     }
-    const rowsPartners = [["type", "name1", "name2", "hp", "active", "notes"]];
+    const rowsPartners = [["type", "name1", "name2", "hp", "active", "notes", "adj1", "adj2"]];
     finalTeams.forEach(partner => {
       if (partner.type) {
-        rowsPartners.push([partner.type, partner.name1, partner.name2, partner.hp, String(partner.active), partner.notes || ""]);
+        rowsPartners.push([partner.type, partner.name1, partner.name2, partner.hp, String(partner.active), partner.notes || "",
+          Number(partner.adj1) || 0, Number(partner.adj2) || 0]);
       }
     });
-    writeSheetRows_(sheetPartners, rowsPartners, 6);
+    writeSheetRows_(sheetPartners, rowsPartners, 8);
     if (state.saveId) cache.put("save_" + state.saveId, "1", 21600);
 
     // Jejak perubahan HP / status tim
@@ -792,10 +806,13 @@ function saveStateCore_(state) {
         const label = t.name1 + (t.name2 && t.name2 !== "-" ? " & " + t.name2 : "");
         if (!c) {
           auditHp.push({ aksi: "TIM_BARU", nama: label, sesudah: "HP " + t.hp, detail: t.type });
-        } else if (Number(c.hp) !== Number(t.hp) || toBool_(c.active) !== toBool_(t.active)) {
+        } else if (Number(c.hp) !== Number(t.hp) || toBool_(c.active) !== toBool_(t.active) ||
+                   (Number(c.adj1) || 0) !== (Number(t.adj1) || 0) || (Number(c.adj2) || 0) !== (Number(t.adj2) || 0)) {
+          const adjNote = ((Number(c.adj1) || 0) !== (Number(t.adj1) || 0) ? " | HP pribadi " + t.name1 + ": penyesuaian " + (Number(c.adj1) || 0) + "->" + (Number(t.adj1) || 0) : "") +
+                          ((Number(c.adj2) || 0) !== (Number(t.adj2) || 0) ? " | HP pribadi " + t.name2 + ": penyesuaian " + (Number(c.adj2) || 0) + "->" + (Number(t.adj2) || 0) : "");
           auditHp.push({
             aksi: "HP_UBAH", nama: label, sebelum: "HP " + c.hp + (toBool_(c.active) ? "" : " (gugur)"),
-            sesudah: "HP " + t.hp + (toBool_(t.active) ? "" : " (gugur)"), detail: t.notes || ""
+            sesudah: "HP " + t.hp + (toBool_(t.active) ? "" : " (gugur)"), detail: (t.notes || "") + adjNote
           });
         }
       });
