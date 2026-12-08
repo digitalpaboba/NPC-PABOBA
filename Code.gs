@@ -29,9 +29,14 @@
 
 // ===== PENGATURAN JEJAK & BATAS WAKTU ALPA =====
 const ABSEN_JAM_WIB = 22;        // alpa otomatis baru boleh dicatat mulai jam ini (WIB, jam SERVER)
-const ABSEN_GRACE_MENIT = 10;    // masa tenggang untuk laporan yang tertunda karena koneksi/jam HP (0 = tanpa tenggang)
+const ABSEN_GRACE_MENIT = 0;     // TANPA tenggang: batas mutlak pukul 22:00:00 WIB (jam SERVER)
 const AUDIT_SHEET = "JejakLaporan";
 const AUDIT_HEAD = ["waktuServer (WIB)", "aksi", "idLaporan", "tanggal", "nama", "statusSebelum", "statusSesudah", "detail", "perangkat", "selisihJamPerangkat (detik)", "dataSebelum (JSON)"];
+
+const BACKUP_SHEET = "BackupLaporan";       // append-only: SETIAP laporan masuk/ubah/hapus dicatat penuh, tidak pernah ditimpa
+const SNAPSHOT_SHEET = "SnapshotLaporan";   // foto seluruh sheet Laporan (sebelum perubahan berisiko + tiap jam)
+const SNAPSHOT_MAKS = 40;                   // jumlah snapshot terakhir yang disimpan
+const COPY_MAKS = 14;                       // jumlah salinan harian Spreadsheet di Google Drive
 
 const LAPORAN_HEAD = ["id", "date", "name", "status", "insight", "time", "insightText", "bookTitle", "pageRange", "author", "insightType", "editCount"];
 
@@ -422,6 +427,8 @@ function applyOpsCore_(ops, meta) {
   const sheet = getOrCreateLaporanSheet_(ss);
 
   let rows = readLaporanRows_(sheet);
+  const originalRows = rows.slice();
+  const bk = [];            // [aksi, baris] untuk BackupLaporan
   const newRows = [];
   let rewrite = false;
   const applied = [];
@@ -441,6 +448,7 @@ function applyOpsCore_(ops, meta) {
 
     if (op.type === "clear") {
       audit.push({ aksi: "CLEAR", detail: rows.length + " baris laporan dikosongkan" });
+      rows.forEach(r => bk.push(["CLEAR", r]));
       rows = [];
       newRows.length = 0;
       rewrite = true;
@@ -452,6 +460,7 @@ function applyOpsCore_(ops, meta) {
       const old = rows.find(r => r[0] === id);
       if (old) {
         audit.push({ aksi: "DELETE", id: id, tanggal: old[1], nama: old[2], sebelum: old[3], detail: "Laporan dihapus", data: JSON.stringify(old) });
+        bk.push(["DELETE", old]);
         rows = rows.filter(r => r[0] !== id);
         rewrite = true;
       }
@@ -465,6 +474,17 @@ function applyOpsCore_(ops, meta) {
 
     if (op.type === "add") {
       if (hasId(id)) { applied.push(id); return; }
+      // BATAS MUTLAK 22:00 WIB (jam server). Setelah lewat, laporan peserta hanya diterima jika
+      // dibuat sebelum 22:00:00 DAN jam perangkat tidak menyimpang jauh dari server (anti jam HP dimundurkan).
+      if (row[3] === "Laporan" && op.manual !== true && absenAllowed_(row[1], now)) {
+        const skew = meta && meta.clientTimeMs ? Math.abs(Number(meta.clientTimeMs) - Date.now()) / 1000 : 0;
+        if (!createdBeforeDeadline_(id, row[1]) || skew > 120) {
+          skipped.push(id);
+          audit.push({ aksi: "ADD_DITOLAK_LEWAT_BATAS", id: id, tanggal: row[1], nama: row[2], sesudah: row[3],
+            detail: "Laporan ditolak: lewat pukul " + ABSEN_JAM_WIB + ":00 WIB (server " + now.stamp + "). Jam laporan di perangkat: " + row[5] + ", selisih jam perangkat " + Math.round(skew) + " dtk" });
+          return;
+        }
+      }
       const dupReport = row[3] === "Laporan" &&
         rows.some(r => r[1] === row[1] && r[2] === row[2] && r[3] === "Laporan");
       if (dupReport) {
@@ -485,6 +505,7 @@ function applyOpsCore_(ops, meta) {
         }
         const removed = rows.splice(autoIdx, 1)[0];
         replaced.push(String(removed[0]));
+        bk.push(["DIGANTI_LAPORAN", removed]);
         refundNames.push(row[2]);
         rewrite = true;
         audit.push({ aksi: "LAPORAN_MENGGANTIKAN_ABSEN", id: id, tanggal: row[1], nama: row[2], sebelum: "Tidak Laporan", sesudah: row[3],
@@ -492,6 +513,7 @@ function applyOpsCore_(ops, meta) {
           data: JSON.stringify(removed) });
       }
       addRow(row);
+      bk.push(["ADD", row]);
       applied.push(id);
       if (autoIdx < 0) {
         audit.push({ aksi: "ADD", id: id, tanggal: row[1], nama: row[2], sesudah: row[3], detail: "jam laporan di perangkat: " + row[5] });
@@ -506,6 +528,7 @@ function applyOpsCore_(ops, meta) {
         return;
       }
       addRow(row);
+      bk.push(["ABSEN", row]);
       applied.push(id);
       audit.push({ aksi: "ABSEN", id: id, tanggal: row[1], nama: row[2], sesudah: "Tidak Laporan", detail: "Alpa otomatis dicatat server pada " + now.stamp + " WIB" });
     } else if (op.type === "update") {
@@ -514,6 +537,8 @@ function applyOpsCore_(ops, meta) {
       const old = rows[idx];
       const changed = [];
       LAPORAN_HEAD.forEach((h, i) => { if (String(old[i]) !== String(row[i])) changed.push(h); });
+      bk.push(["UPDATE_SEBELUM", old]);
+      bk.push(["UPDATE", row]);
       rows[idx] = row;
       rewrite = true;
       applied.push(id);
@@ -527,6 +552,7 @@ function applyOpsCore_(ops, meta) {
   });
 
   if (rewrite) {
+    try { snapshotLaporan_(originalRows, "sebelum perubahan (hapus/ubah/kosongkan)"); } catch (e) { Logger.log("Snapshot gagal: " + e); }
     rows.sort((a, b) => Number(b[0]) - Number(a[0]));
     sheet.getRange(1, 1, Math.max(sheet.getMaxRows(), rows.length + 1), LAPORAN_HEAD.length).setNumberFormat("@");
     writeSheetRows_(sheet, [LAPORAN_HEAD].concat(rows), LAPORAN_HEAD.length);
@@ -536,6 +562,8 @@ function applyOpsCore_(ops, meta) {
     rng.setNumberFormat("@");
     rng.setValues(newRows);
   }
+
+  try { appendBackupRows_(bk); } catch (e) { Logger.log("Backup per laporan gagal: " + e); }
 
   // Alpa yang ditolak karena belum waktunya: satu catatan ringkas (dibatasi 1x per 10 menit agar tidak membanjiri jejak)
   const early = earlyNames.length > 0;
@@ -561,6 +589,213 @@ function applyOpsCore_(ops, meta) {
   return { applied: applied, skipped: skipped, replaced: replaced, early: early, serverTime: now.stamp };
 }
 
+/* ===================== BACKUP OTOMATIS ===================== */
+
+function getBackupSheet_(ss) {
+  let sh = ss.getSheetByName(BACKUP_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(BACKUP_SHEET);
+    sh.getRange(1, 1, 1, LAPORAN_HEAD.length + 2).setValues([["waktuServer (WIB)", "aksi"].concat(LAPORAN_HEAD)]);
+    try { sh.setFrozenRows(1); } catch (e) {}
+  }
+  return sh;
+}
+
+// Catatan per laporan: hanya MENAMBAH baris di bawah (tidak pernah menimpa). entries = [[aksi, barisLaporan], ...]
+function appendBackupRows_(entries) {
+  if (!entries || !entries.length) return;
+  const sh = getBackupSheet_(getSpreadsheetRobust());
+  const stamp = wibNow_().stamp;
+  const out = entries.map(e => [stamp, e[0]].concat(e[1].slice(0, LAPORAN_HEAD.length)));
+  const start = Math.max(sh.getLastRow(), 1) + 1;
+  const rng = sh.getRange(start, 1, out.length, LAPORAN_HEAD.length + 2);
+  rng.setNumberFormat("@");
+  rng.setValues(out);
+}
+
+// Foto seluruh sheet Laporan dalam 1 baris (JSON dipecah per 40.000 karakter karena batas 50.000 per sel)
+function snapshotLaporan_(rows, alasan) {
+  if (!rows || !rows.length) return;
+  const ss = getSpreadsheetRobust();
+  let sh = ss.getSheetByName(SNAPSHOT_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(SNAPSHOT_SHEET);
+    sh.getRange(1, 1, 1, 4).setValues([["waktuServer (WIB)", "alasan", "jumlahBaris", "data (JSON, bagian 1..n)"]]);
+    try { sh.setFrozenRows(1); } catch (e) {}
+  }
+  const json = JSON.stringify(rows);
+  const parts = [];
+  for (let i = 0; i < json.length; i += 40000) parts.push(json.slice(i, i + 40000));
+  const need = 3 + parts.length;
+  if (sh.getMaxColumns() < need) sh.insertColumnsAfter(sh.getMaxColumns(), need - sh.getMaxColumns());
+  const row = [wibNow_().stamp, alasan, rows.length].concat(parts);
+  const start = Math.max(sh.getLastRow(), 1) + 1;
+  const rng = sh.getRange(start, 1, 1, row.length);
+  rng.setNumberFormat("@");
+  rng.setValues([row]);
+  const total = sh.getLastRow() - 1;
+  if (total > SNAPSHOT_MAKS) sh.deleteRows(2, total - SNAPSHOT_MAKS);
+}
+
+function readSnapshots_() {
+  const sh = getSpreadsheetRobust().getSheetByName(SNAPSHOT_SHEET);
+  if (!sh || sh.getLastRow() < 2) return [];
+  const data = sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).getValues();
+  return data.map(r => ({ waktu: String(r[0]), alasan: String(r[1]), jumlah: Number(r[2]) || 0,
+    json: r.slice(3).map(x => String(x || "")).join("") })).reverse(); // [0] = terbaru
+}
+
+function notify_(msg) {
+  Logger.log(msg);
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) {}
+  return msg;
+}
+
+/** Backup manual kapan saja (juga ada di menu "NPC Backup"). */
+function backupSekarang() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    const rows = readLaporanRows_(getOrCreateLaporanSheet_(getSpreadsheetRobust()));
+    snapshotLaporan_(rows, "manual");
+    return notify_("Snapshot dibuat: " + rows.length + " laporan.");
+  } finally { try { lock.releaseLock(); } catch (x) {} }
+}
+
+/** Dipanggil trigger tiap jam: snapshot bila data berubah + salinan harian Spreadsheet ke Google Drive. */
+function backupBerkala() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const ver = getDataVersion();
+    if (props.getProperty("LAST_SNAPSHOT_VERSION") !== ver) {
+      const rows = readLaporanRows_(getOrCreateLaporanSheet_(getSpreadsheetRobust()));
+      snapshotLaporan_(rows, "berkala (tiap jam)");
+      props.setProperty("LAST_SNAPSHOT_VERSION", ver);
+    }
+    const today = wibNow_().date;
+    if (props.getProperty("LAST_COPY_DATE") !== today) {
+      try {
+        const ss = getSpreadsheetRobust();
+        const copy = DriveApp.getFileById(ss.getId()).makeCopy("NPC Backup " + wibNow_().stamp.replace(/:/g, "."));
+        const ids = JSON.parse(props.getProperty("COPY_IDS") || "[]");
+        ids.push(copy.getId());
+        while (ids.length > COPY_MAKS) {
+          try { DriveApp.getFileById(ids.shift()).setTrashed(true); } catch (e) {}
+        }
+        props.setProperty("COPY_IDS", JSON.stringify(ids));
+        props.setProperty("LAST_COPY_DATE", today);
+      } catch (e) { Logger.log("Salinan Drive gagal: " + e); }
+    }
+  } finally { try { lock.releaseLock(); } catch (x) {} }
+}
+
+/** JALANKAN SEKALI dari editor Apps Script: pasang backup tiap jam + menu "NPC Backup" di Google Sheets. */
+function setupBackupOtomatis() {
+  const ss = getSpreadsheetRobust();
+  ScriptApp.getProjectTriggers().forEach(t => {
+    const h = t.getHandlerFunction();
+    if (h === "backupBerkala" || h === "npcOnOpenMenu") ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger("backupBerkala").timeBased().everyHours(1).create();
+  ScriptApp.newTrigger("npcOnOpenMenu").forSpreadsheet(ss).onOpen().create();
+  getBackupSheet_(ss);
+  backupBerkala();
+  return "Backup otomatis terpasang. Muat ulang Google Sheets untuk melihat menu NPC Backup.";
+}
+
+function npcOnOpenMenu() {
+  SpreadsheetApp.getUi().createMenu("NPC Backup")
+    .addItem("Backup sekarang", "backupSekarang")
+    .addItem("Pulihkan laporan yang hilang (dari catatan per laporan)", "pulihkanLaporanHilang")
+    .addItem("Lihat daftar snapshot", "tampilkanDaftarSnapshot")
+    .addItem("Pulihkan dari snapshot terbaru", "pulihkanDariSnapshotTerbaru")
+    .addToUi();
+}
+
+function tampilkanDaftarSnapshot() {
+  const list = readSnapshots_();
+  if (!list.length) return notify_("Belum ada snapshot.");
+  return notify_(list.slice(0, 15).map((x, i) => (i + 1) + ". " + x.waktu + " | " + x.jumlah + " laporan | " + x.alasan).join("\n"));
+}
+
+// Tambahkan kembali baris yang hilang dari daftar `candidates` (baris laporan); yang sudah ada tidak disentuh
+function restoreMissingRows_(candidates, alasan) {
+  const ss = getSpreadsheetRobust();
+  const sheet = getOrCreateLaporanSheet_(ss);
+  const current = readLaporanRows_(sheet);
+  const ids = {}, keyReal = {}, keyAny = {};
+  const isAutoRow = r => String(r[3]) === "Tidak Laporan" && String(r[4]) === "Tidak Insight" && String(r[5]) === "22:00 WIB";
+  current.forEach(r => {
+    ids[r[0]] = true;
+    keyAny[r[1] + "|" + r[2]] = true;
+    if (String(r[3]) === "Laporan") keyReal[r[1] + "|" + r[2]] = true;
+  });
+  const add = [];
+  candidates.forEach(r => {
+    if (ids[r[0]]) return;
+    const k = r[1] + "|" + r[2];
+    if (String(r[3]) === "Laporan" && keyReal[k]) return;
+    if (isAutoRow(r) && keyAny[k]) return;
+    ids[r[0]] = true;
+    if (String(r[3]) === "Laporan") keyReal[k] = true;
+    keyAny[k] = true;
+    add.push(r);
+  });
+  if (!add.length) return 0;
+  snapshotLaporan_(current, "sebelum pemulihan");
+  const all = dedupeAutoLogs_(current.concat(add));
+  all.sort((a, b) => Number(b[0]) - Number(a[0]));
+  sheet.getRange(1, 1, Math.max(sheet.getMaxRows(), all.length + 1), LAPORAN_HEAD.length).setNumberFormat("@");
+  writeSheetRows_(sheet, [LAPORAN_HEAD].concat(all), LAPORAN_HEAD.length);
+  appendAudit_(add.map(r => ({ aksi: "PULIH_BACKUP", id: r[0], tanggal: r[1], nama: r[2], sesudah: r[3], detail: alasan })), { clientId: "PEMULIHAN-MANUAL" });
+  bumpDataVersion_();
+  return add.length;
+}
+
+/**
+ * PEMULIHAN UTAMA untuk PJ (aman, hanya MENAMBAH): mengembalikan semua laporan yang pernah tercatat di
+ * BackupLaporan tetapi sekarang tidak ada di sheet Laporan. Laporan yang sengaja dihapus/dikosongkan PJ
+ * (aksi DELETE / CLEAR) tidak ikut dihidupkan lagi. Bisa dijalankan berulang kali.
+ */
+function pulihkanLaporanHilang() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    const sh = getSpreadsheetRobust().getSheetByName(BACKUP_SHEET);
+    if (!sh || sh.getLastRow() < 2) return notify_("Belum ada catatan di sheet " + BACKUP_SHEET + ".");
+    const data = sh.getRange(2, 1, sh.getLastRow() - 1, LAPORAN_HEAD.length + 2).getValues();
+    const state = {};
+    data.forEach(r => {
+      const aksi = String(r[1]);
+      const row = normalizeLaporanRow_(r.slice(2));
+      if (!row[0]) return;
+      if (aksi === "ADD" || aksi === "ABSEN" || aksi === "UPDATE") state[row[0]] = { alive: true, row: row };
+      else if (aksi === "DELETE" || aksi === "CLEAR" || aksi === "DIGANTI_LAPORAN") state[row[0]] = { alive: false, row: row };
+    });
+    const candidates = Object.keys(state).filter(id => state[id].alive).map(id => state[id].row);
+    const n = restoreMissingRows_(candidates, "Dipulihkan dari BackupLaporan");
+    return notify_(n + " laporan dipulihkan dari catatan per laporan.");
+  } finally { try { lock.releaseLock(); } catch (x) {} }
+}
+
+/** Tambahkan kembali laporan yang hilang berdasarkan snapshot ke-N (1 = terbaru, lihat daftar snapshot). */
+function pulihkanDariSnapshot(nomor) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    const list = readSnapshots_();
+    const snap = list[(Number(nomor) || 1) - 1];
+    if (!snap) return notify_("Snapshot tidak ditemukan.");
+    const rows = JSON.parse(snap.json).map(normalizeLaporanRow_);
+    const n = restoreMissingRows_(rows, "Dipulihkan dari snapshot " + snap.waktu);
+    return notify_(n + " laporan dipulihkan dari snapshot " + snap.waktu + ".");
+  } finally { try { lock.releaseLock(); } catch (x) {} }
+}
+
+function pulihkanDariSnapshotTerbaru() { return pulihkanDariSnapshot(1); }
+
 /* ===================== LAPORAN TERTUNDA vs ALPA OTOMATIS ===================== */
 
 // Apakah laporan (id = waktu pembuatan di perangkat, ms) dibuat sebelum batas jam alpa pada tanggal laporannya?
@@ -569,7 +804,7 @@ function createdBeforeDeadline_(id, dateStr) {
   if (!isFinite(created) || created < 1e12) return false;
   const deadline = Date.parse(String(dateStr) + "T" + String(ABSEN_JAM_WIB).padStart(2, "0") + ":00:00+07:00");
   if (isNaN(deadline)) return false;
-  return created <= deadline + 60000; // toleransi 1 menit
+  return created <= deadline; // tanpa toleransi
 }
 
 // Kembalikan 1 HP untuk tim yang alpa-nya dibatalkan. Dipanggil di bawah lock yang sama dengan penghapusan
@@ -844,29 +1079,22 @@ function saveStateCore_(state) {
 
   // 2. Laporan: dilewati bila klien memakai sinkronisasi operasi (skipLaporan)
   if (!state.skipLaporan) {
+    // PENGAMAN: jalur simpan penuh (klien lama / halaman basi) TIDAK BOLEH menghapus atau menimpa laporan.
+    // Hanya laporan yang belum ada di server yang ditambahkan. Hapus/ubah hanya lewat operasi (ops).
     const sheetLaporan = getOrCreateLaporanSheet_(ss);
     const existing = readLaporanRows_(sheetLaporan);
-    const incoming = state.laporan.filter(l => l && l.id !== undefined && l.id !== null && l.id !== "").map(laporanToRow_);
-    const incomingIds = {};
-    incoming.forEach(r => { incomingIds[r[0]] = true; });
-
-    let extra = [];
-    if (Array.isArray(state.laporanBaseIds)) {
-      const baseIds = {};
-      state.laporanBaseIds.forEach(id => { baseIds[String(id)] = true; });
-      // Ada di server, tidak ada di kiriman, dan TIDAK dikenal klien = laporan baru orang lain -> pertahankan.
-      // Dikenal klien tapi tidak dikirim = memang dihapus klien -> buang.
-      extra = existing.filter(r => !incomingIds[r[0]] && !baseIds[r[0]]);
+    const existingIds = {};
+    existing.forEach(r => { existingIds[r[0]] = true; });
+    const additions = state.laporan.filter(l => l && l.id !== undefined && l.id !== null && l.id !== "").map(laporanToRow_)
+      .filter(r => !existingIds[r[0]]);
+    if (additions.length) {
+      try { snapshotLaporan_(existing, "sebelum simpan penuh (klien lama)"); } catch (e) {}
+      const rowsLaporan = dedupeAutoLogs_(existing.concat(additions));
+      rowsLaporan.sort((a, b) => Number(b[0]) - Number(a[0]));
+      sheetLaporan.getRange(1, 1, Math.max(sheetLaporan.getMaxRows(), rowsLaporan.length + 1), LAPORAN_HEAD.length).setNumberFormat("@");
+      writeSheetRows_(sheetLaporan, [LAPORAN_HEAD].concat(rowsLaporan), LAPORAN_HEAD.length);
+      try { appendBackupRows_(additions.map(r => ["ADD", r])); } catch (e) {}
     }
-    // Klien versi lama (tanpa laporanBaseIds): perilaku lama (timpa), tapi laporan yang masuk
-    // via addLaporan tetap aman karena klien baru selalu mengirim baseIds.
-
-    let rowsLaporan = dedupeAutoLogs_(incoming.concat(extra));
-    rowsLaporan.sort((a, b) => Number(b[0]) - Number(a[0]));
-
-    sheetLaporan.getRange(1, 1, Math.max(sheetLaporan.getMaxRows(), rowsLaporan.length + 1), LAPORAN_HEAD.length)
-      .setNumberFormat("@");
-    writeSheetRows_(sheetLaporan, [LAPORAN_HEAD].concat(rowsLaporan), LAPORAN_HEAD.length);
   }
 
   // 3. Partners (HP): gabung 3 arah berbasis selisih, idempoten via saveId
