@@ -29,7 +29,7 @@
 
 // ===== PENGATURAN JEJAK & BATAS WAKTU ALPA =====
 const ABSEN_JAM_WIB = 22;        // alpa otomatis baru boleh dicatat mulai jam ini (WIB, jam SERVER)
-const ABSEN_GRACE_MENIT = 3;     // masa tenggang untuk laporan yang tertunda karena koneksi (0 = tanpa tenggang)
+const ABSEN_GRACE_MENIT = 10;    // masa tenggang untuk laporan yang tertunda karena koneksi/jam HP (0 = tanpa tenggang)
 const AUDIT_SHEET = "JejakLaporan";
 const AUDIT_HEAD = ["waktuServer (WIB)", "aksi", "idLaporan", "tanggal", "nama", "statusSebelum", "statusSesudah", "detail", "perangkat", "selisihJamPerangkat (detik)", "dataSebelum (JSON)"];
 
@@ -282,10 +282,17 @@ function readLaporanRows_(sheet) {
 // Buang log auto-absen ganda (tanggal + nama sama). Laporan asli tidak pernah disentuh.
 function dedupeAutoLogs_(rows) {
   const seenAuto = {};
+  // Laporan asli untuk tanggal+nama tertentu SELALU menang atas alpa otomatis
+  const hasReal = {};
+  rows.forEach(r => {
+    const auto = String(r[3]) === "Tidak Laporan" && String(r[4]) === "Tidak Insight" && String(r[5]) === "22:00 WIB";
+    if (!auto && String(r[3]) === "Laporan") hasReal[r[1] + "|" + r[2]] = true;
+  });
   return rows.filter(r => {
     const isAuto = String(r[3]) === "Tidak Laporan" && String(r[4]) === "Tidak Insight" && String(r[5]) === "22:00 WIB";
     if (!isAuto) return true;
     const key = r[1] + "|" + r[2];
+    if (hasReal[key]) return false;
     if (seenAuto[key]) return false;
     seenAuto[key] = true;
     return true;
@@ -419,6 +426,8 @@ function applyOpsCore_(ops, meta) {
   let rewrite = false;
   const applied = [];
   const skipped = [];
+  const replaced = [];      // id baris alpa otomatis yang digantikan laporan asli
+  const refundNames = [];   // nama peserta yang HP-nya harus dikembalikan 1
   const audit = [];
   const earlyNames = [];
   const now = wibNow_();
@@ -463,14 +472,30 @@ function applyOpsCore_(ops, meta) {
         audit.push({ aksi: "ADD_DITOLAK_DUPLIKAT", id: id, tanggal: row[1], nama: row[2], sesudah: row[3], detail: "Sudah ada laporan untuk tanggal dan nama yang sama" });
         return;
       }
-      const autoRow = row[3] === "Laporan" && rows.find(r => r[1] === row[1] && r[2] === row[2] && isAuto(r));
+      // Laporan asli masuk padahal alpa otomatis sudah tercatat (laporan tertunda koneksi / jam HP meleset).
+      // Jika laporan DIBUAT sebelum batas waktu (atau diinput PJ manual), laporan menang:
+      // baris alpa dihapus dan HP dikembalikan. Jika dibuat setelah batas, ditolak (tidak jadi dobel).
+      const autoIdx = row[3] === "Laporan" ? rows.findIndex(r => r[1] === row[1] && r[2] === row[2] && isAuto(r)) : -1;
+      if (autoIdx >= 0) {
+        if (!(op.manual === true || createdBeforeDeadline_(id, row[1]))) {
+          skipped.push(id);
+          audit.push({ aksi: "ADD_DITOLAK_SETELAH_ABSEN", id: id, tanggal: row[1], nama: row[2], sesudah: row[3],
+            detail: "Laporan dibuat setelah batas " + ABSEN_JAM_WIB + ":00 WIB dan alpa otomatis sudah tercatat. Jam laporan di perangkat: " + row[5] });
+          return;
+        }
+        const removed = rows.splice(autoIdx, 1)[0];
+        replaced.push(String(removed[0]));
+        refundNames.push(row[2]);
+        rewrite = true;
+        audit.push({ aksi: "LAPORAN_MENGGANTIKAN_ABSEN", id: id, tanggal: row[1], nama: row[2], sebelum: "Tidak Laporan", sesudah: row[3],
+          detail: "Laporan dibuat sebelum batas waktu tetapi tiba terlambat; alpa otomatis (id " + removed[0] + ") dihapus dan HP dikembalikan. Jam laporan di perangkat: " + row[5],
+          data: JSON.stringify(removed) });
+      }
       addRow(row);
       applied.push(id);
-      audit.push({
-        aksi: autoRow ? "ADD_SETELAH_ABSEN" : "ADD", id: id, tanggal: row[1], nama: row[2], sesudah: row[3],
-        detail: (autoRow ? "PERIKSA: laporan masuk setelah alpa otomatis tercatat (HP mungkin sudah terpotong). " : "") +
-                "jam laporan di perangkat: " + row[5]
-      });
+      if (autoIdx < 0) {
+        audit.push({ aksi: "ADD", id: id, tanggal: row[1], nama: row[2], sesudah: row[3], detail: "jam laporan di perangkat: " + row[5] });
+      }
     } else if (op.type === "absen") {
       if (hasId(id)) { applied.push(id); return; }
       const exists = rows.some(r => r[1] === row[1] && r[2] === row[2]);
@@ -527,9 +552,85 @@ function applyOpsCore_(ops, meta) {
     } catch (e) {}
   }
 
+  if (refundNames.length) {
+    try { refundHp_(refundNames, audit); } catch (e) { Logger.log("Refund HP gagal: " + e); }
+  }
+
   appendAudit_(audit, meta);
   if (rewrite || newRows.length) bumpDataVersion_();
-  return { applied: applied, skipped: skipped, early: early, serverTime: now.stamp };
+  return { applied: applied, skipped: skipped, replaced: replaced, early: early, serverTime: now.stamp };
+}
+
+/* ===================== LAPORAN TERTUNDA vs ALPA OTOMATIS ===================== */
+
+// Apakah laporan (id = waktu pembuatan di perangkat, ms) dibuat sebelum batas jam alpa pada tanggal laporannya?
+function createdBeforeDeadline_(id, dateStr) {
+  const created = Number(id);
+  if (!isFinite(created) || created < 1e12) return false;
+  const deadline = Date.parse(String(dateStr) + "T" + String(ABSEN_JAM_WIB).padStart(2, "0") + ":00:00+07:00");
+  if (isNaN(deadline)) return false;
+  return created <= deadline + 60000; // toleransi 1 menit
+}
+
+// Kembalikan 1 HP untuk tim yang alpa-nya dibatalkan. Dipanggil di bawah lock yang sama dengan penghapusan
+// baris alpa, sehingga atomik dan tidak bisa terhitung dua kali.
+function refundHp_(names, audit) {
+  const ss = getSpreadsheetRobust();
+  const sheet = ss.getSheetByName("Partners");
+  if (!sheet) return;
+  const teams = readPartners_(sheet);
+  let changed = false;
+  names.forEach(name => {
+    const t = teams.find(x => x.name1 === name || x.name2 === name);
+    if (!t) return;
+    const before = Number(t.hp) || 0;
+    const after = Math.min(0, before + 1);
+    if (after === before) return;
+    t.hp = after;
+    const threshold = t.type === "PARTNER" ? -6 : -3;
+    let revived = false;
+    if (!toBool_(t.active) && after > threshold && !t.notes) { t.active = true; revived = true; }
+    changed = true;
+    audit.push({ aksi: "HP_DIKEMBALIKAN", nama: name, sebelum: "HP " + before, sesudah: "HP " + after,
+      detail: "Alpa otomatis dibatalkan karena laporan asli masuk" + (revived ? " (tim dihidupkan kembali)" : "") });
+  });
+  if (!changed) return;
+  const rows = [["type", "name1", "name2", "hp", "active", "notes", "adj1", "adj2"]];
+  teams.forEach(p => {
+    if (p.type) rows.push([p.type, p.name1, p.name2, p.hp, String(p.active), p.notes || "", Number(p.adj1) || 0, Number(p.adj2) || 0]);
+  });
+  writeSheetRows_(sheet, rows, 8);
+}
+
+/**
+ * PERBAIKAN DATA LAMA (jalankan SEKALI manual dari editor Apps Script).
+ * Mencari tanggal+nama yang punya laporan asli SEKALIGUS alpa otomatis (akibat bug lama),
+ * menghapus baris alpa-nya dan mengembalikan 1 HP per baris yang dihapus.
+ */
+function perbaikiLaporanGanda() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(28000);
+  try {
+    const ss = getSpreadsheetRobust();
+    const sheet = getOrCreateLaporanSheet_(ss);
+    const rows = readLaporanRows_(sheet);
+    const isAutoRow = r => String(r[3]) === "Tidak Laporan" && String(r[4]) === "Tidak Insight" && String(r[5]) === "22:00 WIB";
+    const real = {};
+    rows.forEach(r => { if (!isAutoRow(r) && String(r[3]) === "Laporan") real[r[1] + "|" + r[2]] = true; });
+    const keep = [], removed = [];
+    rows.forEach(r => { (isAutoRow(r) && real[r[1] + "|" + r[2]] ? removed : keep).push(r); });
+    if (!removed.length) return "Tidak ada data ganda.";
+    keep.sort((a, b) => Number(b[0]) - Number(a[0]));
+    sheet.getRange(1, 1, Math.max(sheet.getMaxRows(), keep.length + 1), LAPORAN_HEAD.length).setNumberFormat("@");
+    writeSheetRows_(sheet, [LAPORAN_HEAD].concat(keep), LAPORAN_HEAD.length);
+    const audit = removed.map(r => ({ aksi: "PERBAIKAN_GANDA", id: r[0], tanggal: r[1], nama: r[2], sebelum: "Tidak Laporan", sesudah: "Laporan", detail: "Alpa otomatis dihapus karena sudah ada laporan asli", data: JSON.stringify(r) }));
+    refundHp_(removed.map(r => r[2]), audit);
+    appendAudit_(audit, { clientId: "PERBAIKAN-MANUAL" });
+    bumpDataVersion_();
+    return removed.length + " baris alpa ganda dihapus dan HP dikembalikan.";
+  } finally {
+    try { lock.releaseLock(); } catch (x) {}
+  }
 }
 
 /* ===================== JEJAK (AUDIT TRAIL) & WAKTU ===================== */
