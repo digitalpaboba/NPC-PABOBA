@@ -72,6 +72,7 @@ function doGet(e) {
 
   if (action === "listBatches") {
     try {
+      if (typeof listBatches !== "function") throw new Error("Backup.gs belum ditambahkan ke project");
       return jsonOutput({ ok: true, data: listBatches() });
     } catch (err) {
       return jsonOutput({ ok: false, error: String(err) });
@@ -80,6 +81,7 @@ function doGet(e) {
 
   if (action === "loadBatch") {
     try {
+      if (typeof loadBatch !== "function") throw new Error("Backup.gs belum ditambahkan ke project");
       return jsonOutput({ ok: true, data: loadBatch(e.parameter.id) });
     } catch (err) {
       return jsonOutput({ ok: false, error: String(err) });
@@ -148,11 +150,18 @@ function doPost(e) {
 
 function getDatabase() {
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  let locked = false;
+  try {
+    lock.waitLock(20000);
+    locked = true;
+  } catch (e) {
+    // Antrean lock penuh: tetap baca tanpa lock (membaca saja, aman) daripada gagal total
+    Logger.log("Lock baca tidak didapat, baca tanpa lock: " + e);
+  }
   try {
     return getDatabaseCore_();
   } finally {
-    try { lock.releaseLock(); } catch (x) {}
+    if (locked) { try { lock.releaseLock(); } catch (x) {} }
   }
 }
 
@@ -232,7 +241,7 @@ function getSpreadsheetRobust() {
     return SpreadsheetApp.openById(id);
   }
 
-  throw new Error("Spreadsheet tidak terdeteksi! Pastikan script ini dibuat dari dalam Google Sheets.");
+  throw new Error("Spreadsheet tidak terdeteksi. Buka script dari Google Sheets (Ekstensi > Apps Script), atau isi Script Properties SPREADSHEET_ID dengan ID spreadsheet, atau jalankan setSpreadsheetId() sekali.");
 }
 
 /**
@@ -277,6 +286,9 @@ function normalizeLaporanRow_(r) {
 }
 
 function readLaporanRows_(sheet) {
+  if (sheet.getMaxColumns() < LAPORAN_HEAD.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), LAPORAN_HEAD.length - sheet.getMaxColumns());
+  }
   const lastRow = sheet.getLastRow();
   if (lastRow < 2) return [];
   return sheet.getRange(2, 1, lastRow - 1, LAPORAN_HEAD.length).getValues()
@@ -327,7 +339,7 @@ function teamKey_(t) {
 
 function readPartners_(sheet) {
   const data = sheet.getDataRange().getValues();
-  if (!data.length) return [];
+  if (!data.length || !data[0]) return [];
   const notesIdx = data[0].indexOf("notes");
   const adj1Idx = data[0].indexOf("adj1");
   const adj2Idx = data[0].indexOf("adj2");
@@ -1022,7 +1034,7 @@ function getDatabaseCore_() {
     sheetPiket.appendRow(["id", "date", "day", "name"]);
   }
   const dataPiket = sheetPiket.getDataRange().getValues();
-  const headersPiket = dataPiket[0];
+  const headersPiket = dataPiket[0] || [];
   const hasDateCol = headersPiket.indexOf("date") !== -1;
 
   for (let i = 1; i < dataPiket.length; i++) {
@@ -1208,4 +1220,23 @@ function saveStateCore_(state) {
 
   bumpDataVersion_();
   return true;
+}
+
+
+/**
+ * JALANKAN SEKALI jika script berdiri sendiri (bukan dibuat dari dalam Google Sheets).
+ * Ganti ID_SPREADSHEET_ANDA dengan ID di URL Google Sheets (bagian antara /d/ dan /edit).
+ */
+function setSpreadsheetId() {
+  const id = "ID_SPREADSHEET_ANDA";
+  SpreadsheetApp.openById(id); // uji akses
+  PropertiesService.getScriptProperties().setProperty("SPREADSHEET_ID", id);
+  return "SPREADSHEET_ID tersimpan";
+}
+
+/** Uji baca database dari editor Apps Script (Run > ujiBacaDatabase, lalu lihat Execution log). */
+function ujiBacaDatabase() {
+  const db = getDatabase();
+  Logger.log("OK. Peserta " + db.participants.length + ", laporan " + db.laporan.length + ", tim " + db.partners.length + ", piket " + db.piketPj.length);
+  return "OK";
 }
