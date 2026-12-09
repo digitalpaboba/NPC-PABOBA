@@ -1635,6 +1635,49 @@
       return url.indexOf("https://script.google.com/") === 0;
     }
 
+    // ===== Helper jaringan: timeout, deteksi respons bukan JSON, dan retry =====
+    function npcFetch(u, opts) {
+      const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 30000) : null;
+      const o = Object.assign({}, opts || {});
+      if (ctrl) o.signal = ctrl.signal;
+      return fetch(u, o).then(function (r) { if (timer) clearTimeout(timer); return r; },
+        function (e) {
+          if (timer) clearTimeout(timer);
+          if (e && e.name === 'AbortError') throw new Error("Server Google tidak merespons dalam 30 detik (timeout).");
+          throw new Error("Tidak bisa menjangkau server Google (periksa internet, atau akses Web App belum diatur ke Siapa saja). " + (e && e.message ? e.message : ""));
+        });
+    }
+
+    function npcParse(res) {
+      return res.text().then(function (t) {
+        let json = null;
+        try { json = JSON.parse(t); } catch (e) {}
+        if (json === null) {
+          if (/<html|<!doctype/i.test(t)) {
+            throw new Error("Server mengembalikan halaman HTML, bukan data. Pastikan Web App di-deploy dengan akses \"Siapa saja\" dan sudah memakai versi terbaru (Deploy > Kelola deployment > Edit > Versi baru).");
+          }
+          throw new Error("Respons server bukan JSON (HTTP " + res.status + ").");
+        }
+        return json;
+      });
+    }
+
+    function npcGetWithRetry(u, tries) {
+      let attempt = 0;
+      const run = function () {
+        attempt++;
+        return npcFetch(u, { method: "GET", redirect: "follow" }).then(npcParse).then(function (json) {
+          if (!json || json.ok !== true) throw new Error((json && json.error) || "Respons API tidak valid");
+          return json;
+        }).catch(function (err) {
+          if (attempt >= tries) throw err;
+          return new Promise(function (resolve) { setTimeout(resolve, 1200 * attempt); }).then(run);
+        });
+      };
+      return run();
+    }
+
     function npcApiRunner() {
       const cb = { ok: function () {}, fail: function () {} };
       const url = String(window.NPC_API_URL).trim();
@@ -1643,42 +1686,30 @@
         withFailureHandler: function (fn) { cb.fail = fn; return api; },
         getDatabase: function () {
           const sep = url.indexOf("?") === -1 ? "?" : "&";
-          fetch(url + sep + "action=load&t=" + Date.now(), { method: "GET", redirect: "follow" })
-            .then(function (res) { return res.json(); })
-            .then(function (json) {
-              if (!json || json.ok !== true) throw new Error((json && json.error) || "Respons API tidak valid");
-              cb.ok(json.data);
-            })
+          npcGetWithRetry(url + sep + "action=load&t=" + Date.now(), 3)
+            .then(function (json) { cb.ok(json.data); })
             .catch(function (err) { cb.fail(err); });
         },
         listBatches: function () {
           const sep = url.indexOf("?") === -1 ? "?" : "&";
-          fetch(url + sep + "action=listBatches&t=" + Date.now(), { method: "GET", redirect: "follow" })
-            .then(function (res) { return res.json(); })
-            .then(function (json) {
-              if (!json || json.ok !== true) throw new Error((json && json.error) || "Respons API tidak valid");
-              cb.ok(json.data);
-            })
+          npcGetWithRetry(url + sep + "action=listBatches&t=" + Date.now(), 2)
+            .then(function (json) { cb.ok(json.data); })
             .catch(function (err) { cb.fail(err); });
         },
         loadBatch: function (batchId) {
           const sep = url.indexOf("?") === -1 ? "?" : "&";
-          fetch(url + sep + "action=loadBatch&id=" + encodeURIComponent(batchId) + "&t=" + Date.now(), { method: "GET", redirect: "follow" })
-            .then(function (res) { return res.json(); })
-            .then(function (json) {
-              if (!json || json.ok !== true) throw new Error((json && json.error) || "Respons API tidak valid");
-              cb.ok(json.data);
-            })
+          npcGetWithRetry(url + sep + "action=loadBatch&id=" + encodeURIComponent(batchId) + "&t=" + Date.now(), 2)
+            .then(function (json) { cb.ok(json.data); })
             .catch(function (err) { cb.fail(err); });
         },
         backupBatchToArchive: function (st, batchName, archiveLaporan) {
-          fetch(url, {
+          npcFetch(url, {
             method: "POST",
             redirect: "follow",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({ action: "backupBatch", state: st, batchName: batchName, archiveLaporan: archiveLaporan })
           })
-            .then(function (res) { return res.json(); })
+            .then(npcParse)
             .then(function (json) {
               if (!json || json.ok !== true) throw new Error((json && json.error) || "Backup ditolak server");
               cb.ok(json.data);
@@ -1687,22 +1718,18 @@
         },
         getDataVersion: function () {
           const sep = url.indexOf("?") === -1 ? "?" : "&";
-          fetch(url + sep + "action=version&t=" + Date.now(), { method: "GET", redirect: "follow" })
-            .then(function (res) { return res.json(); })
-            .then(function (json) {
-              if (!json || json.ok !== true) throw new Error((json && json.error) || "Respons API tidak valid");
-              cb.ok(json.data.version);
-            })
+          npcGetWithRetry(url + sep + "action=version&t=" + Date.now(), 3)
+            .then(function (json) { cb.ok(json.data.version); })
             .catch(function (err) { cb.fail(err); });
         },
         applyLogOps: function (ops, meta) {
-          fetch(url, {
+          npcFetch(url, {
             method: "POST",
             redirect: "follow",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({ action: "ops", ops: ops, meta: meta || null })
           })
-            .then(function (res) { return res.json(); })
+            .then(npcParse)
             .then(function (json) {
               if (!json || json.ok !== true) throw new Error((json && json.error) || "Operasi ditolak server");
               cb.ok(json.data);
@@ -1710,13 +1737,13 @@
             .catch(function (err) { cb.fail(err); });
         },
         saveStateToSheet: function (st) {
-          fetch(url, {
+          npcFetch(url, {
             method: "POST",
             redirect: "follow",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({ action: "save", state: st })
           })
-            .then(function (res) { return res.json(); })
+            .then(npcParse)
             .then(function (json) {
               if (!json || json.ok !== true) throw new Error((json && json.error) || "Penyimpanan ditolak server");
               cb.ok(true);
@@ -1938,7 +1965,7 @@
             .withFailureHandler(function(err) {
               console.error("Gagal sinkronisasi Google Sheets:", err);
               if (!isBackgroundSync || isInitialLoad) {
-                showCustomAlert("Gagal Membaca Sheets", "Aplikasi tidak dapat terhubung ke Google Sheets. Sistem beralih ke Database lokal perangkat.", "fa-solid fa-triangle-exclamation", "text-rose-500", "bg-rose-50");
+                showCustomAlert("Gagal Membaca Sheets", "Aplikasi tidak dapat terhubung ke Google Sheets. Sistem beralih ke Database lokal perangkat. Penyebab: " + String((err && err.message) ? err.message : err).slice(0, 220), "fa-solid fa-triangle-exclamation", "text-rose-500", "bg-rose-50");
               }
               if (isInitialLoad) {
                 isInitialLoad = false;
